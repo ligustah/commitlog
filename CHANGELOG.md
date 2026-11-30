@@ -25,7 +25,9 @@ library from that fork onward.
   window fails with `ErrLogLocked`; back off and retry, as that error already
   asks. A checkpoint still lands after any stalled write, never under it, and
   so does the discard marker. `Delete` still waits, because it removes the
-  directory.
+  directory. When `Close` or `CloseDiscarding` is called while another shutdown
+  is already running, it now waits for that shutdown, up to the same bound, and
+  returns nil without writing anything itself.
 
 ## v0.106.1 — 2026-11-30
 
