@@ -1894,7 +1894,7 @@ run_guard "close stops waiting on a stalled write" commitlog.go   $'\tcase <-ctx
 run_guard "a checkpoint does not hold the log lock across its write" commitlog.go   $'\terr := l.syncActiveSegment()\n\tl.mu.RUnlock()' $'\terr := l.syncActiveSegment()\n\tdefer l.mu.RUnlock()'   '^TestAStalledCheckpointDoesNotHoldTheWatermark$'
 run_guard "the last checkpoint lands after a stalled one" commitlog.go   $'\t\tl.cpMu.Lock()\n\t\tif last != nil {\n\t\t\terr = last()\n\t\t}\n\t\tl.cpMu.Unlock()' $'\t\tif last != nil {\n\t\t\terr = last()\n\t\t}'   '^TestCloseDoesNotWaitOutAStalledCheckpoint$'
 run_guard "the discard marker lands after a stalled checkpoint" commitlog.go   $'\t\tl.cpMu.Lock()\n\t\tif last != nil {\n\t\t\terr = last()\n\t\t}\n\t\tl.cpMu.Unlock()' $'\t\tif last != nil {\n\t\t\terr = last()\n\t\t}'   '^TestADiscardingCloseLandsItsMarkerAfterAStalledCheckpoint$'
-run_guard "the directory stays claimed while a write can land in it" commitlog.go   $'\treturn stderrors.Join(err, l.shutdown(last, l.closeSegmentsOnly))' $'\treturn stderrors.Join(err, l.shutdown(last, l.closeSegmentsOnly), l.dirLock.release())'   '^TestCloseDoesNotWaitOutAStalledCheckpoint$'
+run_guard "the directory stays claimed while a write can land in it" commitlog.go   $'\treturn l.shutdown(l.finalCheckpoint, l.closeSegmentsOnly)' $'\treturn stderrors.Join(l.shutdown(l.finalCheckpoint, l.closeSegmentsOnly), l.dirLock.release())'   '^TestCloseDoesNotWaitOutAStalledCheckpoint$'
 
 # A failed pass keeps the rewrites it already installed. The neutralization is
 # the return that was there, and it is kept alongside the assignment so the
