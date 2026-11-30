@@ -182,8 +182,10 @@ func TestReplaceOffloadedReadsTheRewrittenFirstBlock(t *testing.T) {
 	require.NotNil(t, seg.store, "the first segment must have offloaded")
 	require.True(t, seg.blockMode)
 
+	// One cache across the swap, as a reader positioned in the segment holds.
+	c := newBlockCache()
 	hdr := make([]byte, msgSetHeaderLen)
-	_, err = seg.ReadAt(hdr, 0)
+	_, err = seg.readAtCache(c, nil, hdr, 0)
 	require.NoError(t, err)
 	first := messageSet(hdr).Offset()
 
@@ -206,7 +208,7 @@ func TestReplaceOffloadedReadsTheRewrittenFirstBlock(t *testing.T) {
 	require.NoError(t, fresh.Sync())
 	replaceOffloaded(t, seg, fresh)
 
-	_, err = seg.ReadAt(hdr, 0)
+	_, err = seg.readAtCache(c, nil, hdr, 0)
 	require.NoError(t, err)
 	require.Equal(t, first+1, messageSet(hdr).Offset(),
 		"the read must come from the rewritten object, not a block decoded before it")
