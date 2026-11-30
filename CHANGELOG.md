@@ -5,6 +5,28 @@ compaction. Extracted from [liftbridge-io/liftbridge](https://github.com/liftbri
 internal commitlog package in June 2024; this changelog covers the standalone
 library from that fork onward.
 
+## v0.107.0 — 2026-11-30
+
+### Fixed
+
+- **Close no longer waits out a checkpoint write that the OS has stalled.** A
+  high-watermark checkpoint is one `MoveFileEx` with write-through, and nothing
+  can cancel it once it is issued. Under load on Windows it has been seen to
+  take more than 20s (reported by wings and durable_streams). The checkpoint
+  tick held the log lock across that call, so appends that roll a segment,
+  `SetHighWatermark` and `Close` all queued behind it. The tick now holds the
+  lock only to read the watermark and sync the segment.
+
+### Changed
+
+- **Close and CloseDiscarding wait at most ~10s for the high-watermark
+  file write.** Past that they return with the segments closed. The directory
+  stays claimed until the write lands, so a `New` over the same path in that
+  window fails with `ErrLogLocked`; back off and retry, as that error already
+  asks. A checkpoint still lands after any stalled write, never under it, and
+  so does the discard marker. `Delete` still waits, because it removes the
+  directory.
+
 ## v0.106.1 — 2026-11-30
 
 ### Fixed
