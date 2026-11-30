@@ -260,6 +260,9 @@ func TestSyncAllRidesOutAHandleTheTickWouldGiveUpOn(t *testing.T) {
 	require.NoError(t, err)
 	l.SetHighWatermark(0)
 	require.NoError(t, l.SyncAll(), "the checkpoint file must exist before it can be held")
+	_, err = l.Append([]*Message{{Key: []byte("k"), Value: []byte("v")}})
+	require.NoError(t, err)
+	l.SetHighWatermark(1)
 
 	hold := (tickWriteRetryBudget + waitedOnRetryBudget) / 2
 	require.Greater(t, hold, tickWriteRetryBudget, "the fixture must sit BETWEEN the two budgets")

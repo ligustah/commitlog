@@ -1896,6 +1896,17 @@ run_guard "the last checkpoint lands after a stalled one" commitlog.go   $'\t\tl
 run_guard "the discard marker lands after a stalled checkpoint" commitlog.go   $'\t\tl.cpMu.Lock()\n\t\tif last != nil {\n\t\t\terr = last()\n\t\t}\n\t\tl.cpMu.Unlock()' $'\t\tif last != nil {\n\t\t\terr = last()\n\t\t}'   '^TestADiscardingCloseLandsItsMarkerAfterAStalledCheckpoint$'
 run_guard "the directory stays claimed while a write can land in it" commitlog.go   $'\treturn l.shutdown(l.finalCheckpoint, l.closeSegmentsOnly)' $'\treturn stderrors.Join(l.shutdown(l.finalCheckpoint, l.closeSegmentsOnly), l.dirLock.release())'   '^TestCloseDoesNotWaitOutAStalledCheckpoint$'
 
+# An idle log costs its tick nothing: no sync, no rewrite of a watermark the
+# file already says. The generation, not the value, is what "already says"
+# compares, so a watermark cut and raised back to the same number is written.
+run_guard "an idle log is not synced" commitlog.go   $'\tif l.checkpointed != nil && *l.checkpointed == now {' $'\tif false && l.checkpointed != nil && *l.checkpointed == now {'   '^TestAnIdleLogDoesNotRewriteItsCheckpoint$'
+run_guard "an unchanged watermark is not rewritten" commitlog.go   $'\tif !l.checkpointed.covers(now.gen) {' $'\tif true {'   '^TestAnIdleLogDoesNotRewriteItsCheckpoint$'
+run_guard "a tick records what its sync covered" commitlog.go   $'\tl.checkpointed = &now\n\treturn nil' $'\treturn nil'   '^TestAnIdleLogDoesNotRewriteItsCheckpoint$'
+run_guard "the watermark generation moves with the watermark" commitlog.go   $'\tl.hwGen++\n\tfor r, ch := range l.hwWaiters {' $'\tfor r, ch := range l.hwWaiters {'   '^TestAWatermarkBackAtTheSameValueIsCheckpointedAgain$'
+run_guard "close does not rewrite an unchanged checkpoint" commitlog.go   $'\t\tif l.checkpointed.covers(gen) {' $'\t\tif false && l.checkpointed.covers(gen) {'   '^TestCloseDoesNotRewriteAnUnchangedCheckpoint$'
+run_guard "close writes a watermark the tick has not caught up with" commitlog.go   $'\t\tif l.checkpointed.covers(gen) {' $'\t\tif l.checkpointed != nil {'   '^TestCloseWritesAWatermarkTheTickHasNotCaughtUpWith$'
+run_guard "logs opened together do not tick together" commitlog.go   $'\tfirst := time.NewTimer(half + rand.N(l.HWCheckpointInterval-half))' $'\tfirst := time.NewTimer(0 * (half + rand.N(l.HWCheckpointInterval-half)))'   '^TestTheFirstCheckpointWaitsHalfAnInterval$'
+
 # A failed pass keeps the rewrites it already installed. The neutralization is
 # the return that was there, and it is kept alongside the assignment so the
 # variable below stays used and the mutation compiles. What it restores is a

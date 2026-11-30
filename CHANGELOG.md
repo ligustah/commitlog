@@ -5,6 +5,28 @@ compaction. Extracted from [liftbridge-io/liftbridge](https://github.com/liftbri
 internal commitlog package in June 2024; this changelog covers the standalone
 library from that fork onward.
 
+## v0.108.0 — 2026-11-30
+
+### Fixed
+
+- **An idle log no longer costs its checkpoint tick an fsync and a rename.**
+  Every open log synced its active segment and rewrote its high-watermark file
+  every `HWCheckpointInterval`, even when nothing had changed. On Windows each
+  of those is a drive-cache flush, and ~1000 idle logs ticking together stalled
+  a whole process (reported by wings). The tick now does nothing when neither
+  the watermark nor the log has changed since the last checkpoint landed. It
+  syncs without rewriting when only records above the watermark were appended.
+
+### Changed
+
+- **Close and SyncAll still sync, but skip rewriting a watermark the file
+  already holds.** A watermark that was lowered by a truncation and raised
+  back to the same value is written again, because the records under it are
+  new.
+- **Each log's first checkpoint tick lands at a random point in the second
+  half of its first interval**, so logs opened together don't flush
+  together. A checkpoint is still never more than one interval stale.
+
 ## v0.107.0 — 2026-11-30
 
 ### Fixed

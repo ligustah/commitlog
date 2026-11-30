@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"math"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -338,8 +339,16 @@ type commitLog struct {
 	// the OS holds back the next one rather than being overtaken by it. Taken
 	// before l.mu, never under it.
 	cpMu sync.Mutex
+	// hwGen counts changes to what the checkpoint vouches for: the watermark
+	// and the records at or below it. Under mu.
+	hwGen int64
+	// checkpointed is what the HW file durably says, once a write has landed:
+	// hwGen at that write, and the newest offset its sync covered. Under cpMu.
+	checkpointed *checkpointState
 	// writeHWFile is atomicWriteFileWithin; a test swaps it, under cpMu, to stall.
 	writeHWFile func(path string, r io.Reader, budget time.Duration) error
+	// syncBacking is segmentBacking.Sync; a test swaps it, under mu, to count.
+	syncBacking func(segmentBacking) error
 	// identityConflict is the disagreement New found between Options.Identity
 	// and the identity stored beside the log, or nil. Written once in New
 	// before the log is handed out and read-only thereafter, so it needs no
@@ -928,6 +937,7 @@ func New(opts Options) (_ CommitLog, err error) {
 		tierReadOnly: readOnlyTiers(opts.Tiers),
 		dirLock:      lock,
 		writeHWFile:  atomicWriteFileWithin,
+		syncBacking:  segmentBacking.Sync,
 	}
 	// Set here rather than passed to newCompactCleaner because it closes over the
 	// log the cleaner belongs to, which does not exist until this line.
@@ -2198,6 +2208,7 @@ func (l *commitLog) OverrideHighWatermark(hw int64) {
 // notifyHWChange signals all HW waiters to wake up because the HW has changed.
 // This must be called within the log mutex.
 func (l *commitLog) notifyHWChange() {
+	l.hwGen++
 	for r, ch := range l.hwWaiters {
 		ch <- false
 		delete(l.hwWaiters, r)
@@ -2462,13 +2473,19 @@ func (l *commitLog) Close() error {
 
 // finalCheckpoint syncs the active segment and returns the write that records
 // the high watermark, or nil when the sync failed: a checkpoint ahead of the
-// data it describes is the dangerous direction. The caller must hold l.mu.
+// data it describes is the dangerous direction. The caller must hold l.mu, and
+// the write runs under cpMu: it writes nothing when the file already says hw.
 func (l *commitLog) finalCheckpoint() (func() error, error) {
-	hw := l.hw
+	hw, gen := l.hw, l.hwGen
 	if err := l.syncActiveSegment(); err != nil {
 		return nil, err
 	}
-	return func() error { return l.writeCheckpoint(hw, waitedOnRetryBudget) }, nil
+	return func() error {
+		if l.checkpointed.covers(gen) {
+			return nil
+		}
+		return l.writeCheckpoint(hw, waitedOnRetryBudget)
+	}, nil
 }
 
 // CloseDiscarding closes the log without making any of it durable, and poisons
@@ -3305,7 +3322,18 @@ func (l *commitLog) split(oldActiveSegment *segment) error {
 	return nil
 }
 
+// checkpointHWLoop starts each log at a random point in the second half of its
+// first interval, so logs opened together do not write together.
 func (l *commitLog) checkpointHWLoop() {
+	half := l.HWCheckpointInterval / 2
+	first := time.NewTimer(half + rand.N(l.HWCheckpointInterval-half))
+	defer first.Stop()
+	select {
+	case <-first.C:
+	case <-l.closed:
+		return
+	}
+	l.checkpointHWTick()
 	l.tickUntilClosed(l.HWCheckpointInterval, l.checkpointHWTick)
 }
 
@@ -3501,6 +3529,9 @@ func (l *commitLog) forEachSegment(sync func(*segment) error) error {
 // across the file write: a write the OS stalls must not hold up appends, a
 // watermark advance, or a Close. A log already shutting down refuses, so
 // nothing is written after shutdown's last write.
+//
+// A log with nothing new since the last checkpoint costs nothing: no sync and
+// no write.
 func (l *commitLog) checkpointHW(budget time.Duration) error {
 	l.cpMu.Lock()
 	defer l.cpMu.Unlock()
@@ -3513,19 +3544,41 @@ func (l *commitLog) checkpointHW(budget time.Duration) error {
 		l.mu.RUnlock()
 		return ErrCommitLogClosed
 	}
+	now := checkpointState{gen: l.hwGen, newest: l.NewestOffset()}
+	if l.checkpointed != nil && *l.checkpointed == now {
+		l.mu.RUnlock()
+		return nil
+	}
 	hw := l.hw
 	err := l.syncActiveSegment()
 	l.mu.RUnlock()
 	if err != nil {
 		return err
 	}
-	return l.writeCheckpoint(hw, budget)
+	if !l.checkpointed.covers(now.gen) {
+		if err := l.writeCheckpoint(hw, budget); err != nil {
+			return err
+		}
+	}
+	l.checkpointed = &now
+	return nil
+}
+
+// checkpointState is what a landed checkpoint write vouches for.
+type checkpointState struct {
+	gen    int64
+	newest int64
+}
+
+// covers reports whether the HW file already durably records generation gen.
+func (s *checkpointState) covers(gen int64) bool {
+	return s != nil && s.gen == gen
 }
 
 // syncActiveSegment fsyncs the log bytes a checkpoint is about to vouch for.
 // The caller must hold l.mu.
 func (l *commitLog) syncActiveSegment() error {
-	if err := l.activeSegment().backing.Sync(); err != nil {
+	if err := l.syncBacking(l.activeSegment().backing); err != nil {
 		return errors.Wrap(err, "failed to sync log file")
 	}
 	return nil
