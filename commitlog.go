@@ -332,10 +332,14 @@ type commitLog struct {
 	tierMu       sync.RWMutex
 	tierReadOnly map[string]bool
 	// dirLock is this log's exclusive claim on its directory, held from New
-	// until Close or Delete. Not guarded by l.mu: it is set once before the log
-	// is handed out and released once by whichever of Close/Delete runs first,
-	// both of which already serialise on stopBackgroundLoops.
+	// until the last write of a shutdown lands. Released under l.mu.
 	dirLock *dirLock
+	// cpMu orders every write of the high-watermark file, so a write stalled in
+	// the OS holds back the next one rather than being overtaken by it. Taken
+	// before l.mu, never under it.
+	cpMu sync.Mutex
+	// writeHWFile is atomicWriteFileWithin; a test swaps it, under cpMu, to stall.
+	writeHWFile func(path string, r io.Reader, budget time.Duration) error
 	// identityConflict is the disagreement New found between Options.Identity
 	// and the identity stored beside the log, or nil. Written once in New
 	// before the log is handed out and read-only thereafter, so it needs no
@@ -375,9 +379,10 @@ type commitLog struct {
 	syncFollowers    int64
 	hw               int64
 	closed           chan struct{}
-	closeOnce        sync.Once      // guards close(l.closed)
-	bgWG             sync.WaitGroup // tracks the checkpoint + cleaner loops
-	segmentsClosed   bool           // guards closeSegments (under mu)
+	closeOnce        sync.Once // guards close(l.closed)
+	cleanerWG        sync.WaitGroup
+	checkpointWG     sync.WaitGroup
+	segmentsClosed   bool // under mu
 	segments         []*segment
 	vActiveSegment   *segment
 	hwWaiters        map[contextReader]chan bool
@@ -919,6 +924,7 @@ func New(opts Options) (_ CommitLog, err error) {
 		syncDurable:  -1,
 		tierReadOnly: readOnlyTiers(opts.Tiers),
 		dirLock:      lock,
+		writeHWFile:  atomicWriteFileWithin,
 	}
 	// Set here rather than passed to newCompactCleaner because it closes over the
 	// log the cleaner belongs to, which does not exist until this line.
@@ -959,13 +965,8 @@ func New(opts Options) (_ CommitLog, err error) {
 		return nil, err
 	}
 
-	// Track the background loops so Close/Delete can wait for them to exit before
-	// closing segments (otherwise a loop mid-iteration keeps operating on segment
-	// files after they are closed, which on Windows holds file handles/mmaps and
-	// makes reopening the same path fail).
-	l.bgWG.Add(2)
-	go func() { defer l.bgWG.Done(); l.checkpointHWLoop() }()
-	go func() { defer l.bgWG.Done(); l.cleanerLoop() }()
+	l.checkpointWG.Go(l.checkpointHWLoop)
+	l.cleanerWG.Go(l.cleanerLoop)
 
 	return l, nil
 }
@@ -2315,57 +2316,92 @@ func (l *commitLog) activeSegment() *segment {
 	return (*segment)(atomic.LoadPointer((*unsafe.Pointer)(unsafe.Pointer(&l.vActiveSegment))))
 }
 
-// stopBackgroundLoops signals the checkpoint and cleaner loops to stop and blocks
-// until both have returned. It is idempotent and safe for concurrent callers.
-//
-// It MUST NOT be called while holding l.mu: the loops acquire l.mu mid-iteration
-// (checkpointHWLoop RLocks; cleanerLoop's Clean RLocks then Locks), so waiting for
-// them to finish while holding l.mu would deadlock.
+// stopBackgroundLoops signals both loops to stop and waits for the cleaner,
+// which works on segments outside l.mu. The checkpoint loop touches segments
+// only under l.mu, so it is joined by shutdown instead, which must not wait on
+// a file write nothing can cancel. Idempotent; MUST NOT be called holding l.mu.
 func (l *commitLog) stopBackgroundLoops() {
 	l.closeOnce.Do(func() { close(l.closed) })
-	l.bgWG.Wait()
+	l.cleanerWG.Wait()
 }
 
-// closeSegments checkpoints the high watermark and closes every segment. The
-// caller must hold l.mu. Idempotent: a second call is a no-op.
-func (l *commitLog) closeSegments() error {
-	if l.segmentsClosed {
-		return nil
+// closeWaitBudget bounds how long Close and CloseDiscarding wait on the
+// high-watermark file. Longer than waitedOnRetryBudget, so a write riding out a
+// held handle still reports to the caller.
+var closeWaitBudget = 2 * waitedOnRetryBudget
+
+// shutdown writes the high-watermark file a last time with last (nil writes
+// nothing), after any checkpoint already in flight; closes the segments with
+// closeSegments; then gives the directory back. The caller has closed l.closed,
+// so no checkpoint starts after last.
+//
+// A write in flight is one syscall nothing can cancel, so shutdown waits for
+// last and the release at most closeWaitBudget. Past that it returns with the
+// segments closed, and the directory stays claimed until the write lands: a
+// second opener sees ErrLogLocked rather than a checkpoint of ours landing over
+// its own.
+func (l *commitLog) shutdown(last func() error, closeSegments func() error) error {
+	written := make(chan error, 1)
+	released := make(chan error, 1)
+	segmentsDone := make(chan struct{})
+	go func() {
+		var err error
+		l.cpMu.Lock()
+		if last != nil {
+			err = last()
+		}
+		l.cpMu.Unlock()
+		written <- err
+		<-segmentsDone
+		l.checkpointWG.Wait()
+		l.mu.Lock()
+		released <- l.dirLock.release()
+		l.mu.Unlock()
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), closeWaitBudget)
+	defer cancel()
+	var errs []error
+	pendingWrite := true
+	select {
+	case err := <-written:
+		errs = append(errs, err)
+		pendingWrite = false
+	case <-ctx.Done():
 	}
-	// The last checkpoint this log will write, with a Close() waiting on it.
-	// Its failure is REPORTED, never fatal to the rest of this function: the
-	// checkpoint is an optimization that RecoverTail rides out staleness in
-	// (see checkpointHWLoop, which logs a failed tick and moves on), while
-	// closing the segments is the part nothing else will do. Returning here
-	// made a best-effort write abort the mandatory work — every segment left
-	// open with its index mapped, which is the exact outcome the paragraph
-	// below refuses to accept from a segment that genuinely failed to close.
-	//
-	// It also broke the claim Close makes directly above its release(): that
-	// the directory is given back only after the segments are shut, so no
-	// window exists where this process has let go of the directory but still
-	// holds files open in it. A checkpoint failure opened precisely that
-	// window, and a second process taking the lock inside it is the two-writer
-	// state the lock exists to prevent.
-	return stderrors.Join(l.checkpointHW(waitedOnRetryBudget), l.closeSegmentsOnly())
+	// Closing the segments is the part nothing else will do, so a failed or
+	// stalled write never skips it.
+	l.mu.Lock()
+	errs = append(errs, closeSegments())
+	l.mu.Unlock()
+	close(segmentsDone)
+
+	select {
+	case err := <-released:
+		if pendingWrite {
+			errs = append(errs, <-written)
+		}
+		return stderrors.Join(append(errs, err)...)
+	case <-ctx.Done():
+		go l.reportLateShutdown(pendingWrite, written, released)
+		return stderrors.Join(errs...)
+	}
+}
+
+func (l *commitLog) reportLateShutdown(pendingWrite bool, written, released <-chan error) {
+	var err error
+	if pendingWrite {
+		err = <-written
+	}
+	if err = stderrors.Join(err, <-released); err != nil {
+		slog.Warn("log shutdown failed after Close returned",
+			slog.String("path", l.Path), slog.String("err", err.Error()))
+	}
 }
 
 // closeSegmentsOnly closes every segment WITHOUT checkpointing the high
-// watermark. The caller must hold l.mu. Idempotent, like closeSegments.
-//
-// Delete is the caller that wants this. A checkpoint is a note about where to
-// resume a log that still exists; writing one into a directory that is about to
-// be removed is work whose only possible outcomes are wasted or harmful. Delete
-// already said so about the background loop — it sets l.deleted first precisely
-// "so the checkpoint loop skips writing to a directory about to be removed" —
-// and then called closeSegments, which wrote that same checkpoint synchronously
-// on the way out.
-//
-// That contradiction had teeth once the checkpoint stopped aborting the close:
-// its error now reaches Delete's caller, where an early return skips both the
-// lock release and the removal. A best-effort write nobody wanted could leave
-// the log closed, the directory locked for the life of the process, and the
-// files still on disk. sqlcdc reported it against real failed deletes.
+// watermark; Close writes its checkpoint separately and Delete writes none. The
+// caller must hold l.mu. Idempotent: a second call is a no-op.
 func (l *commitLog) closeSegmentsOnly() error {
 	if l.segmentsClosed {
 		return nil
@@ -2393,23 +2429,31 @@ func (l *commitLog) closeSegmentsOnly() error {
 	return stderrors.Join(errs...)
 }
 
-// Close stops the background goroutines (checkpoint + cleaner), then checkpoints
-// the high watermark and closes each log segment file. It waits for the
-// background loops to exit before touching segments so no goroutine operates on a
-// closed segment.
+// Close stops the background loops, checkpoints the high watermark, closes each
+// segment and gives the directory back. See shutdown for a checkpoint the OS
+// stalls.
 func (l *commitLog) Close() error {
-	// Stop and join the background loops without l.mu held (see the doc on
-	// stopBackgroundLoops), then close segments under l.mu.
 	l.stopBackgroundLoops()
 
 	l.mu.Lock()
-	defer l.mu.Unlock()
-	// The directory claim outlives the segments and is given back last, so no
-	// window exists where this process has stopped holding the directory but
-	// still has a segment file open. A second process taking the lock in that
-	// window would be exactly the two-writer state the lock exists to prevent.
-	err := l.closeSegments()
-	return stderrors.Join(err, l.dirLock.release())
+	last, err := l.finalCheckpoint()
+	l.mu.Unlock()
+	return stderrors.Join(err, l.shutdown(last, l.closeSegmentsOnly))
+}
+
+// finalCheckpoint syncs the active segment and returns the write that records
+// the high watermark, or nil when the segments are already closed or the sync
+// failed: a checkpoint ahead of the data it describes is the dangerous
+// direction. The caller must hold l.mu.
+func (l *commitLog) finalCheckpoint() (func() error, error) {
+	if l.segmentsClosed {
+		return nil, nil
+	}
+	hw := l.hw
+	if err := l.syncActiveSegment(); err != nil {
+		return nil, err
+	}
+	return func() error { return l.writeCheckpoint(hw, waitedOnRetryBudget) }, nil
 }
 
 // CloseDiscarding closes the log without making any of it durable, and poisons
@@ -2438,32 +2482,26 @@ func (l *commitLog) Close() error {
 // where the directory outlives the log — most often because something else owns
 // it, like a t.TempDir() that will be swept at the end of the run.
 func (l *commitLog) CloseDiscarding() error {
-	// Same order as Close: loops joined without l.mu (see stopBackgroundLoops),
-	// then segments under it, then the directory claim last so no window exists
-	// where this process has let go of the directory but still holds a file
-	// open in it.
 	l.stopBackgroundLoops()
 
 	l.mu.Lock()
-	defer l.mu.Unlock()
-	err := l.discardSegments()
-	return stderrors.Join(err, l.dirLock.release())
+	var mark func() error
+	if !l.segmentsClosed {
+		mark = l.markDiscarded
+	}
+	l.mu.Unlock()
+	// The marker goes down before the segments close unless the OS stalls it:
+	// it is the only thing between a discarded directory and a silent reopen,
+	// so it is worth writing before the state it describes exists.
+	return l.shutdown(mark, l.discardSegments)
 }
 
-// discardSegments closes every segment non-durably and marks the directory
-// discarded. The caller must hold l.mu. Idempotent, like closeSegments.
+// discardSegments closes every segment non-durably. The caller must hold l.mu.
+// Idempotent, like closeSegmentsOnly.
 func (l *commitLog) discardSegments() error {
 	if l.segmentsClosed {
 		return nil
 	}
-	// The marker goes down FIRST, and its failure does not stop the close. Two
-	// separate reasons, both taken from closeSegments' own history. Closing the
-	// segments is the part nothing else will do, so nothing best-effort may
-	// abort it. And the marker is the only thing standing between a discarded
-	// directory and a silent reopen — so if the segments are going to be closed
-	// non-durably either way, the refusal is worth writing before the state it
-	// describes exists, not after.
-	markErr := l.markDiscarded()
 	var errs []error
 	for _, segment := range l.segments {
 		// closeDiscarding wants the segment lock held, as close() does; Close()
@@ -2476,7 +2514,7 @@ func (l *commitLog) discardSegments() error {
 		}
 	}
 	l.segmentsClosed = true
-	return stderrors.Join(append(errs, markErr)...)
+	return stderrors.Join(errs...)
 }
 
 // markDiscarded writes hwDiscardedMarker over the high-watermark file.
@@ -2508,14 +2546,18 @@ func (l *commitLog) Delete() error {
 	l.mu.Unlock()
 
 	l.stopBackgroundLoops()
+	// Unlike Close, Delete waits out a checkpoint in flight: the removal below
+	// cannot run under a rename into the same directory.
+	l.checkpointWG.Wait()
+	l.cpMu.Lock()
+	defer l.cpMu.Unlock()
 
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	// closeSegmentsOnly, not closeSegments: this log is being removed, so the
-	// high-watermark checkpoint is a note about where to resume something that
-	// will not exist. Writing it is at best wasted and at worst fatal to the
-	// delete — its error would return here, before the release and the removal.
-	// See closeSegmentsOnly.
+	// No final checkpoint: this log is being removed, so it is a note about
+	// where to resume something that will not exist. Writing it is at best
+	// wasted and at worst fatal to the delete — its error would return here,
+	// before the release and the removal. See closeSegmentsOnly.
 	//
 	// The claim goes back on EVERY path out of here, including the one where a
 	// segment refused to close. There is no retry that can recover it later:
@@ -3254,16 +3296,10 @@ func (l *commitLog) checkpointHWLoop() {
 	l.tickUntilClosed(l.HWCheckpointInterval, l.checkpointHWTick)
 }
 
-// checkpointHWTick is one pass of the loop above. A deleted log stops writing
-// but does not stop the loop: tickUntilClosed ends on l.closed, and Delete
-// closes it.
+// checkpointHWTick is one pass of the loop above.
 func (l *commitLog) checkpointHWTick() {
-	l.mu.RLock()
-	defer l.mu.RUnlock()
-	if l.deleted {
-		return
-	}
-	if err := l.checkpointHW(tickWriteRetryBudget); err != nil {
+	err := l.checkpointHW(tickWriteRetryBudget)
+	if err != nil && !stderrors.Is(err, ErrCommitLogClosed) && !stderrors.Is(err, ErrCommitLogDeleted) {
 		// Transient on Windows: the atomic rename can hit a sharing
 		// violation while a scanner holds the file. The checkpoint is
 		// only an optimization (RecoverTail rides out staleness), so a
@@ -3398,8 +3434,6 @@ func (l *commitLog) SyncAll() error {
 	if err := l.syncSegments(); err != nil {
 		return err
 	}
-	l.mu.RLock()
-	defer l.mu.RUnlock()
 	// A durability BARRIER: the caller invoked this to make the log durable now
 	// and is waiting on the answer. Nothing retries it, so it waits the handle
 	// out rather than handing back a failure the tick would have shrugged off.
@@ -3449,20 +3483,46 @@ func (l *commitLog) forEachSegment(sync func(*segment) error) error {
 // property, not the file's: the same write is free to fail on the tick, which
 // has the next tick behind it, and must not fail for SyncAll or Close, which
 // have a caller waiting and nothing behind them. See tickWriteRetryBudget.
+//
+// l.mu is held only to read the watermark and sync the data it describes, never
+// across the file write: a write the OS stalls must not hold up appends, a
+// watermark advance, or a Close. A log already shutting down refuses, so
+// nothing is written after shutdown's last write.
 func (l *commitLog) checkpointHW(budget time.Duration) error {
-	var (
-		hw   = l.hw
-		r    = strings.NewReader(strconv.FormatInt(hw, 10))
-		file = filepath.Join(l.Path, hwFileName)
-	)
-
-	// fsync the log file before writing the HW to disk
-	err := l.activeSegment().backing.Sync()
+	l.cpMu.Lock()
+	defer l.cpMu.Unlock()
+	l.mu.RLock()
+	switch {
+	case l.deleted:
+		l.mu.RUnlock()
+		return ErrCommitLogDeleted
+	case l.IsClosed():
+		l.mu.RUnlock()
+		return ErrCommitLogClosed
+	}
+	hw := l.hw
+	err := l.syncActiveSegment()
+	l.mu.RUnlock()
 	if err != nil {
+		return err
+	}
+	return l.writeCheckpoint(hw, budget)
+}
+
+// syncActiveSegment fsyncs the log bytes a checkpoint is about to vouch for.
+// The caller must hold l.mu.
+func (l *commitLog) syncActiveSegment() error {
+	if err := l.activeSegment().backing.Sync(); err != nil {
 		return errors.Wrap(err, "failed to sync log file")
 	}
+	return nil
+}
 
-	return atomicWriteFileWithin(file, r, budget)
+// writeCheckpoint writes hw to the high-watermark file. The caller must hold
+// cpMu.
+func (l *commitLog) writeCheckpoint(hw int64, budget time.Duration) error {
+	return l.writeHWFile(filepath.Join(l.Path, hwFileName),
+		strings.NewReader(strconv.FormatInt(hw, 10)), budget)
 }
 
 // SegmentBlockCounts reports each segment's in-memory block-index size

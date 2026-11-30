@@ -33,8 +33,8 @@ func (l *commitLog) cleanerLoop() {
 //
 // Go picks uniformly among ready cases, so a tick that arrives at the same
 // moment as the close may still run fn once. That is a race with the close, not
-// a use after it: everything fn touches is alive until Close returns, and Close
-// waits for this loop.
+// a use after it: the cleaner's fn works on segments Close does not close until
+// it has joined the loop, and the checkpoint's fn refuses once the log closes.
 func (l *commitLog) tickUntilClosed(interval time.Duration, fn func()) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
@@ -95,7 +95,7 @@ func (l *commitLog) tickUntilClosed(interval time.Duration, fn func()) {
 // log never CLEANED, so that is all this does.
 func (l *commitLog) cleanAtOpen() {
 	// A log closed before this goroutine was scheduled has nothing to clean, and
-	// Close is already waiting on bgWG for it.
+	// Close is already waiting on cleanerWG for it.
 	select {
 	case <-l.closed:
 		return

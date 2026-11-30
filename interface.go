@@ -1053,6 +1053,12 @@ type CommitLog interface {
 	// violation on one segment must not leave a directory that no other process
 	// can open. So a caller that logs the error and moves on is correct.
 	//
+	// Close waits about ten seconds at most for the high-watermark file write.
+	// If the OS stalls it longer, Close returns with the segments closed, and the
+	// directory stays claimed until the write lands: a New over the same path
+	// meanwhile fails with ErrLogLocked, so back off and retry.
+	// CloseDiscarding behaves the same way.
+	//
 	// Close and CloseDiscarding are IDEMPOTENT: the segments close once and the
 	// claim is released once, so a second call returns nil and does nothing.
 	// Retrying a failed close is therefore safe and pointless — it cannot
