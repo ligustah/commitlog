@@ -1904,7 +1904,7 @@ run_guard "an unchanged watermark is not rewritten" commitlog.go   $'\tif !l.che
 run_guard "a tick records what its sync covered" commitlog.go   $'\tl.checkpointed = &now\n\treturn nil' $'\treturn nil'   '^TestAnIdleLogDoesNotRewriteItsCheckpoint$'
 run_guard "the watermark generation moves with the watermark" commitlog.go   $'\tl.hwGen++\n\tfor r, ch := range l.hwWaiters {' $'\tfor r, ch := range l.hwWaiters {'   '^TestAWatermarkBackAtTheSameValueIsCheckpointedAgain$'
 run_guard "close does not rewrite an unchanged checkpoint" commitlog.go   $'\t\tif l.checkpointed.covers(gen) {' $'\t\tif false && l.checkpointed.covers(gen) {'   '^TestCloseDoesNotRewriteAnUnchangedCheckpoint$'
-run_guard "close writes a watermark the tick has not caught up with" commitlog.go   $'\t\tif l.checkpointed.covers(gen) {' $'\t\tif l.checkpointed != nil {'   '^TestCloseWritesAWatermarkTheTickHasNotCaughtUpWith$'
+run_guard "close writes a watermark the tick has not caught up with" commitlog.go   $'\t\tif l.checkpointed.covers(gen) {' $'\t\tif l.checkpointed.covers(gen) || true {'   '^TestCloseWritesAWatermarkTheTickHasNotCaughtUpWith$'
 run_guard "logs opened together do not tick together" commitlog.go   $'\tfirst := time.NewTimer(half + rand.N(l.HWCheckpointInterval-half))' $'\tfirst := time.NewTimer(0 * (half + rand.N(l.HWCheckpointInterval-half)))'   '^TestTheFirstCheckpointWaitsHalfAnInterval$'
 
 # A failed pass keeps the rewrites it already installed. The neutralization is
