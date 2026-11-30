@@ -100,11 +100,8 @@ func TestTimestampLookupsRefuseAFailedReadInsteadOfGuessing(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			l, target := buildBlockModeLog(t)
 
-			// A fresh log with no healthy call first: a successful lookup would warm
-			// the segment's block cache, and a cached block is served without
-			// touching the backing at all — so the injection would do nothing and
-			// this would pass for no reason. TestTimestampLookupsWorkOnAHealthyLog
-			// is what establishes the lookup works at all.
+			// TestTimestampLookupsWorkOnAHealthyLog is what establishes the lookup
+			// works at all.
 			for _, s := range l.segmentsSnapshot() {
 				s.Lock()
 				s.backing = &readFailingBacking{s.backing}

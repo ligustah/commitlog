@@ -1385,11 +1385,6 @@ func (s *segment) lastFrameInBlock(start int64) (*entry, error) {
 	if blk == nil {
 		return nil, errIndexCorrupt
 	}
-	// One-shot transient decode, deliberately NOT via the segment's cache:
-	// this runs once per segment open/install, and cache-routed reads left
-	// every freshly installed rewrite retaining a decode buffer pair it
-	// might never serve a read from (part of run 32's per-segment heap
-	// ratchet).
 	_, data, err := s.decodeBlock(nil, *blk, nil, nil)
 	if err != nil {
 		return nil, err
