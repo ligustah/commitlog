@@ -539,6 +539,7 @@ func (r *uncommittedReader) Read(ctx context.Context, p []byte) (n int, err erro
 // committedReader.waitForHW for why that is the wrong thing to tell someone
 // tailing a log.
 func (r *uncommittedReader) waitForData(ctx context.Context, seg *segment) error {
+	r.br.release()
 	if r.noWait {
 		// Recovery scan: the readable bytes are drained and no more are coming.
 		// Return end-of-data instead of parking for appends that never arrive.
@@ -707,7 +708,7 @@ func (r *committedReader) readLoop(
 			n += readSize
 			r.pos = r.br.pos
 		} else {
-			readSize, err = r.seg.ReadAt(p[n:int(int64(n)+lim)], r.pos)
+			readSize, err = r.seg.readAtCache(&r.br.cache, nil, p[n:int(int64(n)+lim)], r.pos)
 			n += readSize
 			r.pos += int64(readSize)
 			// Keep the buffered reader in sync: the next small read must
@@ -791,6 +792,7 @@ func (r *committedReader) syncHW(ctx context.Context) ([]*segment, error) {
 	// than park it, and testing for equality is what keeps both directions
 	// waking it.
 	for clampHW(segments, rawHW) == r.hw {
+		r.br.release()
 		if r.noWait {
 			return nil, io.EOF
 		}

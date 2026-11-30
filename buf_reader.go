@@ -34,6 +34,9 @@ type bufReader struct {
 	data     []byte // buffered data
 	pos      int64  // current byte offset in the segment
 	bufStart int64  // byte offset in segment where data[0] maps to
+	// cache holds the block the last fill decoded, so the next 64 KB of the
+	// same block does not decode it again. See release.
+	cache blockCache
 }
 
 func (b *bufReader) Read(p []byte) (int, error) {
@@ -89,7 +92,7 @@ func (b *bufReader) fill() (int, error) {
 		buf = make([]byte, bufReadSize)
 	}
 	buf = buf[:bufReadSize]
-	n, err := b.seg.ReadAt(buf, b.pos)
+	n, err := b.seg.readAtCache(&b.cache, nil, buf, b.pos)
 	b.data = buf[:n]
 	b.bufStart = b.pos
 	return n, err
@@ -112,6 +115,13 @@ func (b *bufReader) fill() (int, error) {
 // fills, exactly as it would have.
 func (b *bufReader) advanceTo(pos int64) {
 	b.pos = pos
+}
+
+// release drops the decoded block, for a reader about to park. A parked reader
+// may never be read again, and one decoded block per idle reader is the heap a
+// long-lived process cannot get back.
+func (b *bufReader) release() {
+	b.cache.release()
 }
 
 func (b *bufReader) reset(seg *segment, pos int64) {

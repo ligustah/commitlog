@@ -556,13 +556,3 @@ func TestCompressionTruncateBefore(t *testing.T) {
 		require.GreaterOrEqual(t, off, mid)
 	}
 }
-
-func TestBlockCache(t *testing.T) {
-	// The cache's buffers are private (blockCopyIntoCache hands out copies made
-	// under its lock); only the displacement/reset bookkeeping is visible.
-	c := newBlockCache()
-	require.EqualValues(t, -1, c.start)
-	c.start, c.data = 100, []byte("hello")
-	c.reset()
-	require.EqualValues(t, -1, c.start)
-}

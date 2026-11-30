@@ -232,7 +232,6 @@ type segment struct {
 	blockMode    bool
 	blocks       []blockRef
 	physPosition int64
-	cache        *blockCache
 	// records is how many messages this segment holds, and it is read ONLY when
 	// nothing resident can answer: an offloaded segment whose index is in the
 	// store and whose block table has not been fetched. It comes from the
@@ -747,7 +746,6 @@ func openOffloadedSegment(path string, baseOffset, maxBytes int64, codec compres
 	// from a manifest went and re-derived them.
 	sb := newStoreBackingSize(store, meta.LogKey, meta.PhysPosition)
 	s.backing = sb
-	s.cache = newBlockCache()
 	s.blockMode = meta.BlockMode
 	s.position = meta.Position
 	s.physPosition = meta.PhysPosition
@@ -796,7 +794,7 @@ func openOffloadedSegment(path string, baseOffset, maxBytes int64, codec compres
 // which runs under the read lock and could not upgrade.
 //
 // "No lock" is a real constraint and not a style note. It is safe at the four
-// call sites it has — ReadAt, scanReadAt, findEntry, findEntryByTimestamp —
+// call sites it has — ReadAt, readAtCache, findEntry, findEntryByTimestamp —
 // because each takes the segment lock itself immediately afterward, so a caller
 // already holding it was never allowed to use them. The recovery path, which
 // reaches its helpers under the write lock from swapReplacement, builds the
@@ -913,7 +911,6 @@ func (s *segment) initPositions() error {
 		return errors.Wrap(err, "size of segment backing file")
 	}
 	s.physPosition = size
-	s.cache = newBlockCache()
 	s.blocks = s.blocks[:0]
 	if size == 0 {
 		s.blockMode = s.codec != compress.None || s.format == blockv3.Version
@@ -2096,7 +2093,7 @@ func (s *segment) ReadAt(p []byte, off int64) (n int, err error) {
 	}
 	s.RLock()
 	defer s.RUnlock()
-	return s.readAtLocked(p, off)
+	return s.readAtLocked(newBlockCache(), p, off)
 }
 
 // shutErrorLocked says why this segment cannot serve a read, or nil if it can.
@@ -2131,23 +2128,20 @@ func (s *segment) shutErrorLocked() error {
 // used both by ReadAt and by index seeks (findEntry/findEntryByTimestamp) which
 // already hold the read lock and must not re-acquire it (sync.RWMutex read locks
 // are not reentrant in the presence of a waiting writer).
-func (s *segment) readAtLocked(p []byte, off int64) (n int, err error) {
+func (s *segment) readAtLocked(c *blockCache, p []byte, off int64) (n int, err error) {
 	if err := s.shutErrorLocked(); err != nil {
 		return 0, err
 	}
 	if !s.blockMode {
 		return s.backing.ReadAt(p, off)
 	}
-	return s.readBlocks(p, off)
+	return s.readBlocksCache(c, nil, p, off)
 }
 
-// readBlocks serves a read from the logical byte space of a block-compressed
-// segment, decompressing and copying across as many blocks as the request
-// spans. It mirrors os.File.ReadAt semantics: a short read returns io.EOF.
-func (s *segment) readBlocks(p []byte, off int64) (int, error) {
-	return s.readBlocksCache(s.cache, nil, p, off)
-}
-
+// readBlocksCache serves a read from the logical byte space of a
+// block-compressed segment, decompressing and copying across as many blocks as
+// the request spans. It mirrors os.File.ReadAt semantics: a short read returns
+// io.EOF.
 func (s *segment) readBlocksCache(c *blockCache, st *scanStream, p []byte, off int64) (int, error) {
 	if off < 0 {
 		return 0, fmt.Errorf("commitlog: negative read offset %d", off)
@@ -2243,13 +2237,13 @@ func (ss *scanStream) Close() error {
 	return err
 }
 
-// scanReadAt is ReadAt for one-shot sequential scans: block decodes go
-// through the caller's cache instead of the segment's, so a pass over N
-// segments retains one decode buffer pair, not N (see blockCopyIntoCache).
+// readAtCache is ReadAt with the caller's decode cache, for anything that reads
+// a segment more than once: a reader, a scan, a pass. ReadAt itself decodes into
+// a cache that dies with the call.
 //
 // st carries the sweep's open stream, or is nil for a caller that is not
 // sweeping.
-func (s *segment) scanReadAt(c *blockCache, st *scanStream, p []byte, off int64) (n int, err error) {
+func (s *segment) readAtCache(c *blockCache, st *scanStream, p []byte, off int64) (n int, err error) {
 	if err := s.ensureBlocksLoaded(); err != nil {
 		return 0, err
 	}
@@ -2313,25 +2307,21 @@ func (s *segment) blockAt(logical int64) (blockRef, bool) {
 // fresh decode buffer to the GC; run 31's anomaly heap capture showed ~276MB of
 // those pending collection during one clean pass over a ~1200-segment stream.
 //
-// The cache is the CALLER's choice: readers pass the segment's own (repeated
-// reads of a hot segment), one-shot scans pass a per-PASS cache shared across
-// every segment the scan visits — routing scans through the segment cache left
-// every scanned segment retaining a decode buffer pair for its lifetime,
-// O(segments) heap per clean pass (run 32's ~500MB-1GB transients and creeping
-// baseline).
+// The cache is always the caller's — a reader's, or one per pass shared across
+// every segment the pass visits. See blockCache for why a segment never owns one.
 func (s *segment) blockCopyIntoCache(c *blockCache, st *scanStream, dst []byte, b blockRef, srcOff int64) (int, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.seg != s || c.start != b.physStart {
+	if c.src != s.backing || c.start != b.physStart {
 		raw, data, err := s.decodeBlock(st, b, c.raw, c.data)
 		c.raw = raw
 		if err != nil {
 			// The decode may have scribbled over c.data; don't serve it.
-			c.seg, c.start = nil, -1
+			c.src = nil
 			return 0, err
 		}
 		c.data = data
-		c.seg, c.start = s, b.physStart
+		c.src, c.start = s.backing, b.physStart
 	}
 	if srcOff >= int64(len(c.data)) {
 		return 0, io.EOF
@@ -3434,9 +3424,10 @@ func (s *segment) anchorPositionForTimestamp(timestamp int64) (int64, error) {
 // boundary when the target lies in a later block. Callers hold the read lock.
 func (s *segment) scanForward(start int64, match func(m messageSet) bool) (*entry, error) {
 	hdr := make([]byte, msgSetHeaderLen)
+	c := newBlockCache()
 	pos := start
 	for {
-		if _, err := s.readAtLocked(hdr, pos); err != nil {
+		if _, err := s.readAtLocked(c, hdr, pos); err != nil {
 			// ONLY the end of the segment means "nothing here matched". This scan
 			// has no end bound — it relies on the read failing to terminate — so
 			// io.EOF is its stop condition and ErrEntryNotFound is the right answer.
@@ -3704,7 +3695,7 @@ func (s *segmentScanner) Close() error {
 // old index-driven scan for raw segments (positions and sizes match).
 func (s *segmentScanner) Scan() (messageSet, *entry, error) {
 	header := make(messageSet, msgSetHeaderLen)
-	if _, err := s.s.scanReadAt(s.cache, s.stream, header, s.pos); err != nil {
+	if _, err := s.s.readAtCache(s.cache, s.stream, header, s.pos); err != nil {
 		// The scan is over, so release the stream HERE rather than leaving it to
 		// the caller's defer. A caller typically rewrites the segment straight
 		// after draining it, and the defer would not have run yet: on Windows an
@@ -3747,7 +3738,7 @@ func (s *segmentScanner) Scan() (messageSet, *entry, error) {
 			s.pos, size, remaining)
 	}
 	payload := make([]byte, size)
-	if _, err := s.s.scanReadAt(s.cache, s.stream, payload, s.pos+msgSetHeaderLen); err != nil {
+	if _, err := s.s.readAtCache(s.cache, s.stream, payload, s.pos+msgSetHeaderLen); err != nil {
 		return nil, nil, err
 	}
 	msgSet := append(header, payload...)

@@ -2016,6 +2016,18 @@ run_guard "a reader crossing a roll starts the new segment at 0" reader.go   '		
 # either one alone would leave the other unattributed.
 run_guard "a direct read hands the cursor back to the buffer" reader.go   '			r.br.advanceTo(r.pos)' '			_ = r.br'   '^TestReaderCommittedLargeMessage(|Metadata)$'
 
+# A parked reader gives back its decoded block, once per reader kind: each parks
+# in its own place, so each release is its own guard and its own subtest.
+run_guard "a reader parked for appends holds no decoded block" reader.go   'func (r *uncommittedReader) waitForData(ctx context.Context, seg *segment) error {
+	r.br.release()' 'func (r *uncommittedReader) waitForData(ctx context.Context, seg *segment) error {'   '^TestAParkedReaderHoldsNoDecodedBlock$/^uncommitted$'
+run_guard "a reader parked for the watermark holds no decoded block" reader.go   '	for clampHW(segments, rawHW) == r.hw {
+		r.br.release()' '	for clampHW(segments, rawHW) == r.hw {'   '^TestAParkedReaderHoldsNoDecodedBlock$/^committed$'
+
+# A decoded block is keyed by the bytes it came from. Neutralized to the
+# position alone, which is what a rewrite of an offloaded segment defeats: its
+# first block starts where the old object's did.
+run_guard "a cached block is keyed by its backing" segment.go   '	if c.src != s.backing || c.start != b.physStart {' '	if c.src == nil || c.start != b.physStart {'   '^TestReplaceOffloadedReadsTheRewrittenFirstBlock$'
+
 # A header read takes the header, not the whole buffer it was handed. Neutralized
 # back to reading headersBuf entire, which is what turns a buffer bigger than a
 # header into a stream off by the difference -- and then reports the healthy

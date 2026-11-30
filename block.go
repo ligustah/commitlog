@@ -174,13 +174,20 @@ func parseBlockHeader(hdr []byte) (codec compress.Codec, uncompressedLen, compre
 // blockCache memoizes the most recently decompressed block so sequential reads
 // (the buffered reader fills 64 KB at a time from a possibly larger block) don't
 // re-decompress it. Guarded by its own mutex since reads hold only a read lock.
-// A cache may be shared ACROSS segments (a scan's cache walks many), so the
-// entry is keyed by (seg, physStart), not physStart alone — two segments'
-// blocks can share a physical start.
+//
+// A cache belongs to whoever is walking — a reader, a scan, a pass — never to a
+// segment: one held by every segment it has visited is O(segments) resident
+// heap for as long as the log is open. The zero value is an empty cache.
+//
+// The entry is keyed by the BACKING the block was read from, not the segment.
+// A cache walks many segments, whose blocks can share a physical start; and a
+// rewrite swaps the bytes under the same segment while its first block keeps
+// the same physical start. Every change of a segment's bytes installs a new
+// backing, so a backing names one immutable byte sequence.
 type blockCache struct {
 	mu    sync.Mutex
-	seg   *segment
-	start int64 // physStart of the cached block, -1 when empty
+	src   segmentBacking
+	start int64 // physStart of the cached block; meaningless while src is nil
 	data  []byte
 	// raw is the recycled compressed-payload read buffer. Both raw and
 	// data are OWNED by the cache and overwritten on displacement; callers
@@ -189,12 +196,13 @@ type blockCache struct {
 	raw []byte
 }
 
-func newBlockCache() *blockCache { return &blockCache{start: -1} }
+func newBlockCache() *blockCache { return &blockCache{} }
 
-func (c *blockCache) reset() {
+// release drops the entry and both buffers, for a holder that is going idle.
+func (c *blockCache) release() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.seg = nil
-	c.start = -1
+	c.src = nil
 	c.data = nil
+	c.raw = nil
 }

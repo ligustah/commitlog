@@ -4,6 +4,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/ligustah/commitlog/compress"
 	"github.com/stretchr/testify/require"
 )
 
@@ -150,6 +151,65 @@ func TestReplaceOffloadedClearsTheReadAheadWindow(t *testing.T) {
 	sb.mu.Unlock()
 	require.True(t, cleared, "the superseded window must be invalidated")
 	require.NotSame(t, sb, seg.backing, "the segment must read the new generation")
+}
+
+// A rewrite changes the bytes behind the SAME segment, and a block it decoded
+// before the swap must not answer a read after it. The first block starts at the
+// same physical position in both objects, so a cache keyed by position alone
+// serves the dropped record.
+func TestReplaceOffloadedReadsTheRewrittenFirstBlock(t *testing.T) {
+	dir := tempDir(t)
+	store, err := NewFileSegmentStore(filepath.Join(dir, "store"))
+	require.NoError(t, err)
+	l, cleanup := setupWithOptions(t, Options{
+		Path:             dir,
+		MaxSegmentBytes:  1024,
+		Compression:      compress.Zstd,
+		Tiers:            oneTier(store),
+		DisableAutoClean: true,
+	})
+	t.Cleanup(cleanup)
+	var last int64
+	for i := 0; i < 24; i++ {
+		offs, err := l.Append([]*Message{{Key: []byte("k"), Value: []byte("padding value")}})
+		require.NoError(t, err)
+		last = offs[0]
+	}
+	l.SetHighWatermark(last)
+	_, err = l.OffloadBefore(last)
+	require.NoError(t, err)
+	seg := l.segmentsSnapshot()[0]
+	require.NotNil(t, seg.store, "the first segment must have offloaded")
+	require.True(t, seg.blockMode)
+
+	hdr := make([]byte, msgSetHeaderLen)
+	_, err = seg.ReadAt(hdr, 0)
+	require.NoError(t, err)
+	first := messageSet(hdr).Offset()
+
+	// The rewrite a compaction would make: every record but the first.
+	fresh, err := seg.Cleaned()
+	require.NoError(t, err)
+	t.Cleanup(func() { fresh.Delete() })
+	bw := &blockWriter{}
+	bw.reset(fresh)
+	ss := newSegmentScannerCache(seg, newBlockCache())
+	skipped := false
+	for ms, _, err := ss.Scan(); err == nil; ms, _, err = ss.Scan() {
+		if !skipped {
+			skipped = true
+			continue
+		}
+		require.NoError(t, bw.add(ms))
+	}
+	require.NoError(t, bw.flush())
+	require.NoError(t, fresh.Sync())
+	replaceOffloaded(t, seg, fresh)
+
+	_, err = seg.ReadAt(hdr, 0)
+	require.NoError(t, err)
+	require.Equal(t, first+1, messageSet(hdr).Offset(),
+		"the read must come from the rewritten object, not a block decoded before it")
 }
 
 // Rewriting something that was never offloaded is a caller error, not a
