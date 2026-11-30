@@ -1852,10 +1852,14 @@ run_guard "the discard marker is matched whole" commitlog.go   '			if string(b) 
 # the segments closed durably, which is where all the fsyncs are.
 run_guard "a discarding close discards the index" commitlog.go   '		err := segment.closeDiscarding()' '		err := segment.close()'   '^TestCloseDiscardingLeavesTheIndexUnshrunk$'
 
-# The marker is written only while the segments are still open, so a log already
-# closed durably keeps the checkpoint Close wrote. Dropping the condition
-# poisons a directory whose contents were made durable on purpose.
-run_guard "a discard after a durable close changes nothing" commitlog.go   $'\tif !l.segmentsClosed {\n\t\tmark = l.markDiscarded' $'\tif true {\n\t\tmark = l.markDiscarded'   '^TestCloseDiscardingAfterCloseLeavesTheCheckpoint$'
+# Only the first shutdown writes, so a log already closed durably keeps the
+# checkpoint Close wrote. Without the check a later CloseDiscarding poisons a
+# directory whose contents were made durable on purpose.
+run_guard "a discard after a durable close changes nothing" commitlog.go   $'\tif done := l.shutdownDone; done != nil {' $'\tif done := l.shutdownDone; false && done != nil {'   '^TestCloseDiscardingAfterCloseLeavesTheCheckpoint$'
+
+# The same check against a concurrent Close: a second writer would let the first
+# Close return while its write could still land in the directory.
+run_guard "a concurrent close writes no checkpoint of its own" commitlog.go   $'\tif done := l.shutdownDone; done != nil {' $'\tif done := l.shutdownDone; false && done != nil {'   '^TestConcurrentClosesWriteTheCheckpointOnce$'
 
 # Windows only, and the asymmetry is the whole reason it is a separate guard:
 # the lock handle is opened with no sharing, so a Delete that has not released

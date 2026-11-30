@@ -375,14 +375,17 @@ type commitLog struct {
 	// The distinction is worth stating because "only a test reads it" is not a
 	// reason to remove instrumentation, and mistaking the two costs more than
 	// the field is worth.
-	syncLeaders      int64
-	syncFollowers    int64
-	hw               int64
-	closed           chan struct{}
-	closeOnce        sync.Once // guards close(l.closed)
-	cleanerWG        sync.WaitGroup
-	checkpointWG     sync.WaitGroup
-	segmentsClosed   bool // under mu
+	syncLeaders    int64
+	syncFollowers  int64
+	hw             int64
+	closed         chan struct{}
+	closeOnce      sync.Once // guards close(l.closed)
+	cleanerWG      sync.WaitGroup
+	checkpointWG   sync.WaitGroup
+	segmentsClosed bool // under mu
+	// shutdownDone is set, under mu, by the first Close, CloseDiscarding or
+	// Delete, and closed when its work is done.
+	shutdownDone     chan struct{}
 	segments         []*segment
 	vActiveSegment   *segment
 	hwWaiters        map[contextReader]chan bool
@@ -2330,21 +2333,42 @@ func (l *commitLog) stopBackgroundLoops() {
 // held handle still reports to the caller.
 var closeWaitBudget = 2 * waitedOnRetryBudget
 
-// shutdown writes the high-watermark file a last time with last (nil writes
-// nothing), after any checkpoint already in flight; closes the segments with
-// closeSegments; then gives the directory back. The caller has closed l.closed,
-// so no checkpoint starts after last.
+// shutdown stops the loops; writes the high-watermark file a last time with
+// the write prepare returns (nil writes nothing), after any checkpoint already
+// in flight; closes the segments with closeSegments; then gives the directory
+// back. No checkpoint starts after the last write, because l.closed is closed.
+//
+// Only the first shutdown of a log does that work; a later or concurrent one
+// waits for it and returns nil, so no caller returns while a write of another
+// caller's can still land.
 //
 // A write in flight is one syscall nothing can cancel, so shutdown waits for
-// last and the release at most closeWaitBudget. Past that it returns with the
-// segments closed, and the directory stays claimed until the write lands: a
-// second opener sees ErrLogLocked rather than a checkpoint of ours landing over
-// its own.
-func (l *commitLog) shutdown(last func() error, closeSegments func() error) error {
+// the write and the release at most closeWaitBudget. Past that it returns with
+// the segments closed, and the directory stays claimed until the write lands:
+// a second opener sees ErrLogLocked rather than a checkpoint of ours landing
+// over its own.
+func (l *commitLog) shutdown(prepare func() (func() error, error), closeSegments func() error) error {
+	l.stopBackgroundLoops()
+
+	l.mu.Lock()
+	if done := l.shutdownDone; done != nil {
+		l.mu.Unlock()
+		select {
+		case <-done:
+		case <-time.After(closeWaitBudget):
+		}
+		return nil
+	}
+	shutdownDone := make(chan struct{})
+	l.shutdownDone = shutdownDone
+	last, prepareErr := prepare()
+	l.mu.Unlock()
+
 	written := make(chan error, 1)
 	released := make(chan error, 1)
 	segmentsDone := make(chan struct{})
 	go func() {
+		defer close(shutdownDone)
 		var err error
 		l.cpMu.Lock()
 		if last != nil {
@@ -2361,7 +2385,7 @@ func (l *commitLog) shutdown(last func() error, closeSegments func() error) erro
 
 	ctx, cancel := context.WithTimeout(context.Background(), closeWaitBudget)
 	defer cancel()
-	var errs []error
+	errs := []error{prepareErr}
 	pendingWrite := true
 	select {
 	case err := <-written:
@@ -2433,22 +2457,13 @@ func (l *commitLog) closeSegmentsOnly() error {
 // segment and gives the directory back. See shutdown for a checkpoint the OS
 // stalls.
 func (l *commitLog) Close() error {
-	l.stopBackgroundLoops()
-
-	l.mu.Lock()
-	last, err := l.finalCheckpoint()
-	l.mu.Unlock()
-	return stderrors.Join(err, l.shutdown(last, l.closeSegmentsOnly))
+	return l.shutdown(l.finalCheckpoint, l.closeSegmentsOnly)
 }
 
 // finalCheckpoint syncs the active segment and returns the write that records
-// the high watermark, or nil when the segments are already closed or the sync
-// failed: a checkpoint ahead of the data it describes is the dangerous
-// direction. The caller must hold l.mu.
+// the high watermark, or nil when the sync failed: a checkpoint ahead of the
+// data it describes is the dangerous direction. The caller must hold l.mu.
 func (l *commitLog) finalCheckpoint() (func() error, error) {
-	if l.segmentsClosed {
-		return nil, nil
-	}
 	hw := l.hw
 	if err := l.syncActiveSegment(); err != nil {
 		return nil, err
@@ -2482,18 +2497,10 @@ func (l *commitLog) finalCheckpoint() (func() error, error) {
 // where the directory outlives the log — most often because something else owns
 // it, like a t.TempDir() that will be swept at the end of the run.
 func (l *commitLog) CloseDiscarding() error {
-	l.stopBackgroundLoops()
-
-	l.mu.Lock()
-	var mark func() error
-	if !l.segmentsClosed {
-		mark = l.markDiscarded
-	}
-	l.mu.Unlock()
 	// The marker goes down before the segments close unless the OS stalls it:
 	// it is the only thing between a discarded directory and a silent reopen,
 	// so it is worth writing before the state it describes exists.
-	return l.shutdown(mark, l.discardSegments)
+	return l.shutdown(func() (func() error, error) { return l.markDiscarded, nil }, l.discardSegments)
 }
 
 // discardSegments closes every segment non-durably. The caller must hold l.mu.
@@ -2543,11 +2550,17 @@ func (l *commitLog) Delete() error {
 	// checkpoint loop skips writing to a directory about to be removed.
 	l.mu.Lock()
 	l.deleted = true
+	if l.shutdownDone == nil {
+		done := make(chan struct{})
+		l.shutdownDone = done
+		defer close(done)
+	}
 	l.mu.Unlock()
 
 	l.stopBackgroundLoops()
-	// Unlike Close, Delete waits out a checkpoint in flight: the removal below
-	// cannot run under a rename into the same directory.
+	// Unlike Close, Delete waits out a checkpoint in flight, including one a
+	// Close gave up on: the removal below cannot run under a rename into the
+	// same directory.
 	l.checkpointWG.Wait()
 	l.cpMu.Lock()
 	defer l.cpMu.Unlock()

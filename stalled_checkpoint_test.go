@@ -3,6 +3,7 @@ package commitlog
 import (
 	stderrors "errors"
 	"io"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -13,25 +14,31 @@ import (
 // standing in for a MoveFileEx the OS has stalled: one syscall, already issued,
 // that nothing can cancel. It returns once that write is in flight.
 func stallFirstHWWrite(t *testing.T, l *commitLog) (release func()) {
-	entered := make(chan struct{})
-	unblock := make(chan struct{})
-	first := true
-	l.cpMu.Lock()
-	real := l.writeHWFile
-	l.writeHWFile = func(path string, r io.Reader, budget time.Duration) error {
-		if first {
-			first = false
-			close(entered)
-			<-unblock
-		}
-		return real(path, r, budget)
-	}
-	l.cpMu.Unlock()
+	entered, release, _ := installHWWriteStall(t, l)
 	select {
 	case <-entered:
 	case <-time.After(10 * time.Second):
 		t.Fatal("the checkpoint tick never wrote")
 	}
+	return release
+}
+
+// installHWWriteStall stalls the first high-watermark write until release and
+// counts every write. entered closes when the first write is in flight.
+func installHWWriteStall(t *testing.T, l *commitLog) (entered <-chan struct{}, release func(), writes *atomic.Int32) {
+	in := make(chan struct{})
+	unblock := make(chan struct{})
+	writes = new(atomic.Int32)
+	l.cpMu.Lock()
+	real := l.writeHWFile
+	l.writeHWFile = func(path string, r io.Reader, budget time.Duration) error {
+		if writes.Add(1) == 1 {
+			close(in)
+			<-unblock
+		}
+		return real(path, r, budget)
+	}
+	l.cpMu.Unlock()
 	var once bool
 	release = func() {
 		if !once {
@@ -40,7 +47,7 @@ func stallFirstHWWrite(t *testing.T, l *commitLog) (release func()) {
 		}
 	}
 	t.Cleanup(release)
-	return release
+	return in, release, writes
 }
 
 func stallableLog(t *testing.T, path string) *commitLog {
@@ -96,6 +103,33 @@ func TestCloseDoesNotWaitOutAStalledCheckpoint(t *testing.T) {
 	t.Cleanup(func() { _ = reopened.Close() })
 	require.Equal(t, int64(2), reopened.HighWatermark(),
 		"Close's checkpoint lands after the stalled one, never under it")
+}
+
+// A second Close that arrives while the first is writing must not write a
+// checkpoint of its own: the first would return while that write could still
+// land in a directory it had given back.
+func TestConcurrentClosesWriteTheCheckpointOnce(t *testing.T) {
+	l, err := New(Options{
+		Path:                 tempDir(t),
+		MaxSegmentBytes:      4096,
+		HWCheckpointInterval: time.Hour,
+		DisableAutoClean:     true,
+	})
+	require.NoError(t, err)
+	cl := l.(*commitLog)
+	entered, release, writes := installHWWriteStall(t, cl)
+
+	first := make(chan error, 1)
+	go func() { first <- l.Close() }()
+	<-entered
+	second := make(chan error, 1)
+	go func() { second <- l.Close() }()
+	time.Sleep(100 * time.Millisecond)
+	release()
+
+	require.NoError(t, returnsWithin(t, 5*time.Second, "the first Close", func() error { return <-first }))
+	require.NoError(t, returnsWithin(t, 5*time.Second, "the second Close", func() error { return <-second }))
+	require.Equal(t, int32(1), writes.Load())
 }
 
 func TestAStalledCheckpointDoesNotHoldTheWatermark(t *testing.T) {
