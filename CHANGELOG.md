@@ -5,6 +5,25 @@ compaction. Extracted from [liftbridge-io/liftbridge](https://github.com/liftbri
 internal commitlog package in June 2024; this changelog covers the standalone
 library from that fork onward.
 
+## v0.106.1 — 2026-11-30
+
+### Fixed
+
+- **A segment no longer keeps the last block it decoded.** Every segment
+  owned a decode cache holding one raw and one decompressed block for as long
+  as the log was open, so a reader walking N block segments left N block
+  pairs resident. A long-lived process with many quiet streams (reported by
+  wings: ~75% of a 1.3 GB heap) paid that for every segment ever read. The
+  cache now belongs to the reader and is dropped when the reader parks or
+  reaches the end of a bounded read. Reading 30 segments of ~200 KB blocks
+  used to retain 12.8 MB, and now retains nothing.
+
+- **A rewrite of an offloaded segment could be read as the object it
+  replaced.** The decode cache was keyed by physical position, and a
+  rewrite's first block starts where the old object's did, so a block decoded
+  before a compaction swap answered reads after it with records the
+  compaction had removed. The cache is keyed by the backing now.
+
 ## v0.106.0 — 2026-09-10
 
 The log writes version-3 blocks. Requested by durable_streams; the format is
