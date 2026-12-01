@@ -33,7 +33,7 @@ index.go index_cache.go index_mmap_unix.go index_mmap_windows.go
 keydigest.go message.go message_set.go
 segment.go segment_store.go
 descriptor.go dirlock.go dirlock_unix.go dirlock_windows.go
-syncdir_unix.go syncdir_windows.go util.go
+syncdir_unix.go syncdir_windows.go tick.go util.go
 inspect.go leader_epoch_cache.go
 "
 
