@@ -384,14 +384,14 @@ type commitLog struct {
 	// The distinction is worth stating because "only a test reads it" is not a
 	// reason to remove instrumentation, and mistaking the two costs more than
 	// the field is worth.
-	syncLeaders    int64
-	syncFollowers  int64
-	hw             int64
-	closed         chan struct{}
-	closeOnce      sync.Once // guards close(l.closed)
-	cleanerWG      sync.WaitGroup
-	checkpointWG   sync.WaitGroup
-	segmentsClosed bool // under mu
+	syncLeaders     int64
+	syncFollowers   int64
+	hw              int64
+	closed          chan struct{}
+	closeOnce       sync.Once // guards close(l.closed)
+	cleanerTicks    *tickTimer
+	checkpointTicks *tickTimer
+	segmentsClosed  bool // under mu
 	// shutdownDone is set, under mu, by the first Close, CloseDiscarding or
 	// Delete, and closed when its work is done.
 	shutdownDone     chan struct{}
@@ -672,8 +672,8 @@ type Options struct {
 	RemoteIndexCache *RemoteIndexCache
 }
 
-// New creates a new CommitLog and starts a background goroutine which
-// periodically checkpoints the high watermark to disk.
+// New creates a new CommitLog that periodically checkpoints the high watermark
+// to disk and runs its cleaner. An idle log holds timers, not goroutines.
 // New opens the log at opts.Path, taking an EXCLUSIVE claim on that directory
 // for the life of the returned log: a second open of a directory another live
 // process holds fails with ErrLogLocked rather than succeeding into a log the
@@ -978,8 +978,11 @@ func New(opts Options) (_ CommitLog, err error) {
 		return nil, err
 	}
 
-	l.checkpointWG.Go(l.checkpointHWLoop)
-	l.cleanerWG.Go(l.cleanerLoop)
+	// The first checkpoint lands in the second half of its interval, so logs
+	// opened together do not write together.
+	half := l.HWCheckpointInterval / 2
+	l.checkpointTicks = startTickTimer(half+rand.N(l.HWCheckpointInterval-half), l.HWCheckpointInterval, l.checkpointHWTick, l.checkpointHWTick)
+	l.cleanerTicks = startTickTimer(0, l.CleanerInterval, l.cleanAtOpen, l.cleanerTick)
 
 	return l, nil
 }
@@ -2183,9 +2186,8 @@ func (l *commitLog) SetHighWatermark(hw int64) {
 		l.notifyHWChange()
 	}
 	l.mu.Unlock()
-	// No flush here, and the question is settled rather than open — it stood as a
-	// TODO long after checkpointHWLoop answered it. The HW reaches disk on a
-	// ticker (HWCheckpointInterval, 5s by default) and again on Close, so a
+	// No flush here. The HW reaches disk on a tick (HWCheckpointInterval, 5s by
+	// default) and again on Close, so a
 	// checkpoint is at most that stale; recovery is written to expect exactly
 	// that and clamps to what the log can prove it holds.
 	//
@@ -2330,13 +2332,19 @@ func (l *commitLog) activeSegment() *segment {
 	return (*segment)(atomic.LoadPointer((*unsafe.Pointer)(unsafe.Pointer(&l.vActiveSegment))))
 }
 
-// stopBackgroundLoops signals both loops to stop and waits for the cleaner,
-// which works on segments outside l.mu. The checkpoint loop touches segments
-// only under l.mu, so it is joined by shutdown instead, which must not wait on
-// a file write nothing can cancel. Idempotent; MUST NOT be called holding l.mu.
+// stopBackgroundLoops stops both tick timers before l.closed is closed, so no
+// tick starts on a log that reads as closed, and waits for a cleaner tick in
+// flight, which works on segments outside l.mu. A checkpoint tick touches
+// segments only under l.mu, so it is joined by shutdown instead, which must not
+// wait on a file write nothing can cancel. Idempotent; MUST NOT be called
+// holding l.mu.
 func (l *commitLog) stopBackgroundLoops() {
-	l.closeOnce.Do(func() { close(l.closed) })
-	l.cleanerWG.Wait()
+	l.closeOnce.Do(func() {
+		l.checkpointTicks.stop()
+		l.cleanerTicks.stop()
+		close(l.closed)
+	})
+	l.cleanerTicks.wait()
 }
 
 // closeWaitBudget bounds how long Close and CloseDiscarding wait on the
@@ -2388,7 +2396,7 @@ func (l *commitLog) shutdown(prepare func() (func() error, error), closeSegments
 		l.cpMu.Unlock()
 		written <- err
 		<-segmentsDone
-		l.checkpointWG.Wait()
+		l.checkpointTicks.wait()
 		l.mu.Lock()
 		released <- l.dirLock.release()
 		l.mu.Unlock()
@@ -2578,7 +2586,7 @@ func (l *commitLog) Delete() error {
 	// Unlike Close, Delete waits out a checkpoint in flight, including one a
 	// Close gave up on: the removal below cannot run under a rename into the
 	// same directory.
-	l.checkpointWG.Wait()
+	l.checkpointTicks.wait()
 	l.cpMu.Lock()
 	defer l.cpMu.Unlock()
 
@@ -3322,22 +3330,7 @@ func (l *commitLog) split(oldActiveSegment *segment) error {
 	return nil
 }
 
-// checkpointHWLoop starts each log at a random point in the second half of its
-// first interval, so logs opened together do not write together.
-func (l *commitLog) checkpointHWLoop() {
-	half := l.HWCheckpointInterval / 2
-	first := time.NewTimer(half + rand.N(l.HWCheckpointInterval-half))
-	defer first.Stop()
-	select {
-	case <-first.C:
-	case <-l.closed:
-		return
-	}
-	l.checkpointHWTick()
-	l.tickUntilClosed(l.HWCheckpointInterval, l.checkpointHWTick)
-}
-
-// checkpointHWTick is one pass of the loop above.
+// checkpointHWTick is one periodic checkpoint of the high watermark.
 func (l *commitLog) checkpointHWTick() {
 	err := l.checkpointHW(tickWriteRetryBudget)
 	if err != nil && !stderrors.Is(err, ErrCommitLogClosed) && !stderrors.Is(err, ErrCommitLogDeleted) {

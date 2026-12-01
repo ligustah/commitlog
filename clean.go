@@ -16,91 +16,14 @@ import (
 	"github.com/pkg/errors"
 )
 
-func (l *commitLog) cleanerLoop() {
-	l.cleanAtOpen()
-	l.tickUntilClosed(l.CleanerInterval, l.cleanerTick)
-}
-
-// tickUntilClosed runs fn on every tick of interval, and returns when the log
-// closes.
+// cleanAtOpen is the cleaner's first tick, run on the timer as soon as New
+// returns. Nothing on disk records when the last pass ran, so a process that
+// lives less than CleanerInterval would otherwise never clean at all.
 //
-// One select, and the ORDER inside it is the whole reason this is shared: the
-// closed arm returns before fn runs, so a log shutting down does not get one
-// last pass out of a loop that has already been told to stop. Written out twice
-// — here and in checkpointHWLoop — it was two chances to get that backwards,
-// and this repo has already lost a day to a cleaner loop whose PASS was fine
-// and whose loop was not.
-//
-// Go picks uniformly among ready cases, so a tick that arrives at the same
-// moment as the close may still run fn once. That is a race with the close, not
-// a use after it: the cleaner's fn works on segments Close does not close until
-// it has joined the loop, and the checkpoint's fn refuses once the log closes.
-func (l *commitLog) tickUntilClosed(interval time.Duration, fn func()) {
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ticker.C:
-		case <-l.closed:
-			return
-		}
-		fn()
-	}
-}
-
-// cleanAtOpen runs one cleaner pass before the loop ever waits on its ticker.
-//
-// NewTicker does not fire until t+interval, and nothing on disk records when
-// the last pass ran — so the loop above waited a whole CleanerInterval before
-// its first pass, and the clock started over on every process start. A process
-// that lives less than the interval therefore never cleaned at all. Not rarely,
-// not late: never, for the life of the deployment, however much there was to
-// reclaim. sqlcdc measured it — 149 restarts averaging 95.9s against a 5m
-// interval, zero passes in four hours, and the single pass that did once fire
-// reclaimed 69%.
-//
-// This is the same defect as the rolling tick below, one level out: there the
-// pass worked and the loop skipped it, here the pass works and the loop never
-// reaches it. Both hid because every compaction test called Clean() directly,
-// which is the one path production does not take.
-//
-// Cleaning at open rather than persisting a last-clean timestamp, on purpose. A
-// timestamp is a new durable file, a new parse, and a new way to be wrong about
-// time — and the epoch checkpoint already shows what an unchecksummed sidecar
-// costs. The price of the simpler answer is that a restart storm runs a pass per
-// start rather than one per interval, and that is already bounded:
-// CleanRewriteBudget exists precisely so a pass fits inside a short-lived
-// process's kill window. The design anticipated short-lived processes; it just
-// never started a pass in one.
-//
-// Nothing about startup latency changes. This runs on the background goroutine
-// New has already returned from, so a caller is not made to wait for a
-// compaction pass in order to open a log.
-//
-// The open pass reads a HIGH WATERMARK that open() has already restored (see the
-// hwFileName branch there) — without that this would be a pass that cannot
-// compact anything, and the fix would be decorative.
-//
-// It does narrow the gap between New returning and a caller calling
-// SetTierReadOnly. That gap is not new and is already closed the right way: New
-// publishes the log descriptor to the store on its own, so a process that does
-// not own a tier has to say so through Tier.ReadOnly rather than
-// afterwards. This widens an existing requirement, it does not add one.
-// It runs the CLEAN only, and deliberately not a tick. cleanerTick rolls the
-// active segment before it cleans, and it does that ahead of the
-// DisableAutoClean check — so calling a whole tick here rolled a segment at
-// open, on a schedule nobody asked for and even on logs that had switched the
-// automatic cleaner off. TestCleaner read two segments where it had written one.
-// Rolling is the periodic tick's business; the bug being fixed here is that the
-// log never CLEANED, so that is all this does.
+// It cleans and does not roll: a whole cleanerTick here would roll a segment at
+// open, even on a log with DisableAutoClean. A Tier.ReadOnly process must say
+// so in Options, because this pass can run before SetTierReadOnly is called.
 func (l *commitLog) cleanAtOpen() {
-	// A log closed before this goroutine was scheduled has nothing to clean, and
-	// Close is already waiting on cleanerWG for it.
-	select {
-	case <-l.closed:
-		return
-	default:
-	}
 	l.cleanOnce()
 }
 

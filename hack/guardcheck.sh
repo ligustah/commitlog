@@ -1453,7 +1453,7 @@ run_guard "a magic with no version is refused" inspect.go   '		if hdr[0] == bloc
 # Neutralized to a reference rather than a deletion so the method stays used and
 # the package still builds: what must fail is the ASSERTION that a reopened log
 # reclaims bytes, not the compile.
-run_guard "a log cleans at open" clean.go   '	l.cleanAtOpen()' '	_ = l.cleanAtOpen'   '^TestALogCleansAtOpenWithoutWaitingForATick$'
+run_guard "a log cleans at open" commitlog.go   'l.cleanAtOpen, l.cleanerTick)' 'func() {}, l.cleanerTick)'   '^TestALogCleansAtOpenWithoutWaitingForATick$'
 run_guard "a ceiling needs the auto cleaner off" clean.go   '	if _, ok := spec.Ceiling.Get(); ok && !l.DisableAutoClean {' '	if false {'   '^TestACeilingOnAnAutoCleaningLogIsRefused$'
 
 
@@ -1889,7 +1889,7 @@ run_guard "delete does not checkpoint a directory it is removing" commitlog.go  
 # it for tens of seconds under load. Each neutralization is a way Close (or the
 # commit path) ends up waiting on it, or a way the write it gives up on lands
 # somewhere it must not.
-run_guard "close does not join a stalled checkpoint" commitlog.go   $'\tl.cleanerWG.Wait()\n}' $'\tl.cleanerWG.Wait()\n\tl.checkpointWG.Wait()\n}'   '^TestCloseDoesNotWaitOutAStalledCheckpoint$'
+run_guard "close does not join a stalled checkpoint" commitlog.go   $'\tl.cleanerTicks.wait()\n}' $'\tl.cleanerTicks.wait()\n\tl.checkpointTicks.wait()\n}'   '^TestCloseDoesNotWaitOutAStalledCheckpoint$'
 run_guard "close stops waiting on a stalled write" commitlog.go   $'\tcase <-ctx.Done():\n\t\tgo l.reportLateShutdown' $'\tcase <-make(chan struct{}):\n\t\tgo l.reportLateShutdown'   '^TestCloseDoesNotWaitOutAStalledCheckpoint$'
 run_guard "a checkpoint does not hold the log lock across its write" commitlog.go   $'\terr := l.syncActiveSegment()\n\tl.mu.RUnlock()' $'\terr := l.syncActiveSegment()\n\tdefer l.mu.RUnlock()'   '^TestAStalledCheckpointDoesNotHoldTheWatermark$'
 run_guard "the last checkpoint lands after a stalled one" commitlog.go   $'\t\tl.cpMu.Lock()\n\t\tif last != nil {\n\t\t\terr = last()\n\t\t}\n\t\tl.cpMu.Unlock()' $'\t\tif last != nil {\n\t\t\terr = last()\n\t\t}'   '^TestCloseDoesNotWaitOutAStalledCheckpoint$'
@@ -1905,7 +1905,15 @@ run_guard "a tick records what its sync covered" commitlog.go   $'\tl.checkpoint
 run_guard "the watermark generation moves with the watermark" commitlog.go   $'\tl.hwGen++\n\tfor r, ch := range l.hwWaiters {' $'\tfor r, ch := range l.hwWaiters {'   '^TestAWatermarkBackAtTheSameValueIsCheckpointedAgain$'
 run_guard "close does not rewrite an unchanged checkpoint" commitlog.go   $'\t\tif l.checkpointed.covers(gen) {' $'\t\tif false && l.checkpointed.covers(gen) {'   '^TestCloseDoesNotRewriteAnUnchangedCheckpoint$'
 run_guard "close writes a watermark the tick has not caught up with" commitlog.go   $'\t\tif l.checkpointed.covers(gen) {' $'\t\tif l.checkpointed.covers(gen) || true {'   '^TestCloseWritesAWatermarkTheTickHasNotCaughtUpWith$'
-run_guard "logs opened together do not tick together" commitlog.go   $'\tfirst := time.NewTimer(half + rand.N(l.HWCheckpointInterval-half))' $'\tfirst := time.NewTimer(0 * (half + rand.N(l.HWCheckpointInterval-half)))'   '^TestTheFirstCheckpointWaitsHalfAnInterval$'
+run_guard "logs opened together do not tick together" commitlog.go   'startTickTimer(half+rand.N(l.HWCheckpointInterval-half),' 'startTickTimer(0*(half+rand.N(l.HWCheckpointInterval-half)),'   '^TestTheFirstCheckpointWaitsHalfAnInterval$'
+
+# An idle log waits on timers, not goroutines, and the timer keeps the loop's
+# promises: a run never overlaps the last, none starts after stop, and wait
+# joins the one in flight.
+run_guard "an idle log parks no goroutine" tick.go   $'\tt.timer.Reset(t.interval)\n}' $'\tgo func() { time.Sleep(t.interval); t.fire() }()\n}'   '^TestAnIdleLogParksNoGoroutine$'
+run_guard "a stopped timer does not re-arm" tick.go   $'\tif t.stopped {\n\t\tclose(t.idle)\n\t\treturn\n\t}\n\tt.timer.Reset' $'\tif t.stopped {\n\t\tclose(t.idle)\n\t\tt.stopped = false\n\t}\n\tt.timer.Reset'   '^TestATickNeverOverlapsAndNoneStartsAfterStop$'
+run_guard "a tick never overlaps the last" tick.go   $'\trun()\n' $'\tt.timer.Reset(t.interval)\n\trun()\n'   '^TestATickNeverOverlapsAndNoneStartsAfterStop$'
+run_guard "wait joins a tick in flight" tick.go   $'\tif running {\n\t\t<-t.idle\n\t}' $'\t_ = running'   '^TestATickNeverOverlapsAndNoneStartsAfterStop$'
 
 # A failed pass keeps the rewrites it already installed. The neutralization is
 # the return that was there, and it is kept alongside the assignment so the

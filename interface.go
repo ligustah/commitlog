@@ -1042,8 +1042,8 @@ type CommitLog interface {
 	// many blocks a segment ought to have.
 	SegmentBlockCounts() []int
 
-	// Close closes each log segment file and stops the background goroutine
-	// checkpointing the high watermark to disk.
+	// Close closes each log segment file and stops the periodic high-watermark
+	// checkpoint and cleaner.
 	//
 	// What a returned error MEANS, because callers have to decide something and
 	// the answer is not the obvious one: it reports what did not shut down
