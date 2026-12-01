@@ -25,6 +25,15 @@ library from that fork onward.
 - Goroutine dumps no longer show `tickUntilClosed`, `cleanerLoop` or
   `checkpointHWLoop` frames; a tick in flight runs from `(*tickTimer).fire`.
 
+### Docs
+
+- **`CleanSpec.StripBelow` warns that a reader running alongside the pass can
+  lose a range's marker.** The pass rewrites one segment at a time, so such a
+  reader can read a range's records before they are stripped and reach the
+  marker's segment after the marker is gone. A reader that holds records until
+  their marker arrives must not wait on one below `StripBelow`. durable_streams
+  hit this as a read that silently returned a prefix.
+
 ## v0.108.0 — 2026-11-30
 
 ### Fixed
