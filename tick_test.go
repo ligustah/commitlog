@@ -36,7 +36,9 @@ func TestATickNeverOverlapsAndNoneStartsAfterStop(t *testing.T) {
 		running.Add(-1)
 	}
 	tt := startTickTimer(0, time.Microsecond, tick, tick)
-	require.Eventually(t, func() bool { return runs.Load() == 3 }, 5*time.Second, time.Millisecond)
+	require.Eventually(t, func() bool { return runs.Load() >= 3 }, 5*time.Second, time.Millisecond)
+	time.Sleep(50 * time.Millisecond)
+	require.Equal(t, int32(3), runs.Load(), "a tick started while the previous one was running")
 
 	tt.stop()
 	waited := make(chan struct{})
