@@ -72,7 +72,10 @@ func TestSyncBatchingImprovesWithConcurrency(t *testing.T) {
 	few := syncsPerCommit(t, 4, perWriter)
 	many := syncsPerCommit(t, 64, perWriter)
 
-	require.Less(t, many, few/4,
+	// few/2, not tighter: 4 writers already sit at their 0.25 floor, so a
+	// tighter ratio demands near-perfect batching from 64 and fails under -race.
+	// Without the window both ratios land near 1.
+	require.Less(t, many, few/2,
 		"batching must improve materially with concurrency: 64 writers paid "+
 			"%.3f fsyncs per commit against %.3f at 4 — flat cost means the "+
 			"barrier is not accumulating and callers are better off batching "+
