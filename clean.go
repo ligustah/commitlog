@@ -171,6 +171,11 @@ type CleanSpec struct {
 	// and rewrites the survivors without StripHeaders. Offsets, timestamps,
 	// leader epochs, keys, values and attribute bits survive the rewrite.
 	//
+	// The pass rewrites one segment at a time, so a reader running alongside it
+	// can see a range's records before they are stripped and the segment that
+	// held its marker after the marker is gone. A reader that holds records
+	// until their marker arrives must not wait on a marker below StripBelow.
+	//
 	// On a log without Options.Compact this is ignored unless
 	// StripUncompacted is set.
 	//
