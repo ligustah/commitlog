@@ -5,6 +5,26 @@ compaction. Extracted from [liftbridge-io/liftbridge](https://github.com/liftbri
 internal commitlog package in June 2024; this changelog covers the standalone
 library from that fork onward.
 
+## v0.109.0 — 2026-12-01
+
+### Fixed
+
+- **An idle log no longer parks goroutines.** Every open log held two for its
+  whole life, one waiting on the cleaner tick and one on the checkpoint tick:
+  ~16 KB of stack per log, and 16k goroutines over a wings run with thousands
+  of idle logs (reported by durable_streams). Both ticks now run on a timer
+  that re-arms itself, so a log between ticks holds no goroutine. Close and
+  Delete still wait for a tick in flight, no tick starts once the log is
+  closed, and a tick never overlaps the one before it.
+
+### Changed
+
+- **The next tick is scheduled one interval after the previous one returns**,
+  rather than on a fixed cadence. A slow cleaner pass delays the next pass
+  instead of being followed immediately by one.
+- Goroutine dumps no longer show `tickUntilClosed`, `cleanerLoop` or
+  `checkpointHWLoop` frames; a tick in flight runs from `(*tickTimer).fire`.
+
 ## v0.108.0 — 2026-11-30
 
 ### Fixed
