@@ -1256,11 +1256,17 @@ run_guard_windows "a failed close still frees the handle" index.go   '	if trim &
 # current() hands it to readers as usable because the link that would redirect
 # them is written only on success. The neutralization is the bare early return:
 # the source segment then answers ErrSegmentClosed for the life of the process.
-run_guard_windows "a failed replace reopens the source" segment.go   '	if err := os.Rename(s.logPath(), old.logPath()); err != nil {
+run_guard_windows "a failed replace reopens the source" segment.go   '	if err := renameWithRetry(s.logPath(), old.logPath()); err != nil {
 		return stderrors.Join(err, old.reopenLocked())
-	}' '	if err := os.Rename(s.logPath(), old.logPath()); err != nil {
+	}' '	if err := renameWithRetry(s.logPath(), old.logPath()); err != nil {
 		return err
 	}'   '^TestAFailedReplaceLeavesTheSourceReadable$'
+
+# Replace's two renames wait out a handle held on their destination. A scanner
+# or any other process holding a segment file for a moment otherwise fails the
+# compaction commit after the rewrite has been paid for.
+run_guard_windows "replace waits out a held log" segment.go   '	if err := renameWithRetry(s.logPath(), old.logPath()); err != nil {' '	if err := os.Rename(s.logPath(), old.logPath()); err != nil {'   '^TestAReplaceWaitsOutAHandleThatIsReleased$'
+run_guard_windows "replace waits out a held index" segment.go   '	if err := renameWithRetry(s.indexPath(), old.indexPath()); err != nil {' '	if err := os.Rename(s.indexPath(), old.indexPath()); err != nil {'   '^TestAReplaceWaitsOutAHandleThatIsReleased$'
 
 # The offload attach swaps in the store backing whatever the local cleanup
 # reports. The commit already happened IN THE STORE -- the caller published the

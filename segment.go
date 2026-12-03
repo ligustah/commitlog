@@ -3060,10 +3060,10 @@ func (s *segment) Replace(old *segment) error {
 	if err := s.close(); err != nil {
 		return stderrors.Join(err, old.reopenLocked())
 	}
-	if err := os.Rename(s.logPath(), old.logPath()); err != nil {
+	if err := renameWithRetry(s.logPath(), old.logPath()); err != nil {
 		return stderrors.Join(err, old.reopenLocked())
 	}
-	if err := os.Rename(s.indexPath(), old.indexPath()); err != nil {
+	if err := renameWithRetry(s.indexPath(), old.indexPath()); err != nil {
 		// old's log is now s's, so put it back BEFORE reopening old. Reopening
 		// it as-is would bring it up over the rewrite's records while carrying
 		// old's own key digest, which trades a visible failure for a wrong
