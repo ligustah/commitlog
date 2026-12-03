@@ -5,6 +5,17 @@ compaction. Extracted from [liftbridge-io/liftbridge](https://github.com/liftbri
 internal commitlog package in June 2024; this changelog covers the standalone
 library from that fork onward.
 
+## v0.109.2 — 2026-12-03
+
+### Fixed
+
+- **On Windows, a compaction no longer fails because another process briefly
+  holds a segment file.** The commit renames the rewrite over the old segment's
+  log and index. A handle opened without `FILE_SHARE_DELETE` (a virus scanner,
+  for example) failed that rename with "Access is denied", and the pass threw
+  the rewrite away (reported by wings). Both renames now wait out a held
+  destination, as the tier-store publish already did.
+
 ## v0.109.1 — 2026-12-03
 
 ### Fixed
