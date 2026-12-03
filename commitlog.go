@@ -342,8 +342,9 @@ type commitLog struct {
 	// hwGen counts changes to what the checkpoint vouches for: the watermark
 	// and the records at or below it. Under mu.
 	hwGen int64
-	// checkpointed is what the HW file durably says, once a write has landed:
-	// hwGen at that write, and the newest offset its sync covered. Under cpMu.
+	// checkpointed is what the HW file durably says, once a write has landed or
+	// open has read it: hwGen then, and the newest offset the log held. Under
+	// cpMu.
 	checkpointed *checkpointState
 	// writeHWFile is atomicWriteFileWithin; a test swaps it, under cpMu, to stall.
 	writeHWFile func(path string, r io.Reader, budget time.Duration) error
@@ -1035,6 +1036,7 @@ func (l *commitLog) open() error {
 		offloaded[o.BaseOffset] = true
 	}
 
+	hwFileRead := false
 	all, err := os.ReadDir(l.Path)
 	if err != nil {
 		return errors.Wrap(err, "read dir failed")
@@ -1108,6 +1110,7 @@ func (l *commitLog) open() error {
 				return errors.Wrap(err, "parse high watermark file failed")
 			}
 			l.hw = hw
+			hwFileRead = true
 		}
 	}
 	// Every offloaded segment comes from here — the manifest read at the top is
@@ -1228,6 +1231,11 @@ func (l *commitLog) open() error {
 			slog.Int64("newest", newest),
 		)
 		l.hw = newest
+		return nil
+	}
+	if hwFileRead {
+		now := l.checkpointNow()
+		l.checkpointed = &now
 	}
 	return nil
 }
@@ -3330,8 +3338,23 @@ func (l *commitLog) split(oldActiveSegment *segment) error {
 	return nil
 }
 
+// tickCheckpointSlots bounds the checkpoint ticks doing I/O at once across the
+// process. Each holds an OS thread for its fsync and rename, and thousands of
+// logs whose ticks land together exhaust the runtime's thread limit; a tick
+// waiting for a slot parks on a channel and holds none.
+var tickCheckpointSlots = make(chan struct{}, 64)
+
 // checkpointHWTick is one periodic checkpoint of the high watermark.
 func (l *commitLog) checkpointHWTick() {
+	if l.checkpointIsCurrent() {
+		return
+	}
+	select {
+	case tickCheckpointSlots <- struct{}{}:
+	case <-l.closed:
+		return
+	}
+	defer func() { <-tickCheckpointSlots }()
 	err := l.checkpointHW(tickWriteRetryBudget)
 	if err != nil && !stderrors.Is(err, ErrCommitLogClosed) && !stderrors.Is(err, ErrCommitLogDeleted) {
 		// Transient on Windows: the atomic rename can hit a sharing
@@ -3537,8 +3560,8 @@ func (l *commitLog) checkpointHW(budget time.Duration) error {
 		l.mu.RUnlock()
 		return ErrCommitLogClosed
 	}
-	now := checkpointState{gen: l.hwGen, newest: l.NewestOffset()}
-	if l.checkpointed != nil && *l.checkpointed == now {
+	now := l.checkpointNow()
+	if l.checkpointed.is(now) {
 		l.mu.RUnlock()
 		return nil
 	}
@@ -3561,6 +3584,25 @@ func (l *commitLog) checkpointHW(budget time.Duration) error {
 type checkpointState struct {
 	gen    int64
 	newest int64
+}
+
+// checkpointNow is what a checkpoint taken now would vouch for. The caller must
+// hold l.mu.
+func (l *commitLog) checkpointNow() checkpointState {
+	return checkpointState{gen: l.hwGen, newest: l.NewestOffset()}
+}
+
+// checkpointIsCurrent reports whether a checkpoint now would do no I/O.
+func (l *commitLog) checkpointIsCurrent() bool {
+	l.cpMu.Lock()
+	defer l.cpMu.Unlock()
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	return l.checkpointed.is(l.checkpointNow())
+}
+
+func (s *checkpointState) is(now checkpointState) bool {
+	return s != nil && *s == now
 }
 
 // covers reports whether the HW file already durably records generation gen.

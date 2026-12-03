@@ -2,6 +2,7 @@ package commitlog
 
 import (
 	"io"
+	"os"
 	"path/filepath"
 	"sync/atomic"
 	"testing"
@@ -44,6 +45,8 @@ func tickingLog(t *testing.T, path string) (*commitLog, *atomic.Int32) {
 	require.NoError(t, err)
 	cl := l.(*commitLog)
 	writes := countHWWrites(cl)
+	cl.cpMu.Lock()
+	defer cl.cpMu.Unlock()
 	for range 3 {
 		_, err := l.Append([]*Message{{Value: []byte("v")}})
 		require.NoError(t, err)
@@ -134,6 +137,112 @@ func TestCloseWritesAWatermarkTheTickHasNotCaughtUpWith(t *testing.T) {
 	l.cpMu.Unlock()
 	require.NoError(t, <-closed)
 	require.Equal(t, "3", hwOnDisk(t, path))
+}
+
+func TestAReopenedLogDoesNoCheckpointIOUntilSomethingChanges(t *testing.T) {
+	path := tempDir(t)
+	l, writes := tickingLog(t, path)
+	settledWrites(t, writes, 1)
+	require.NoError(t, l.Close())
+
+	reopened, err := New(Options{Path: path, MaxSegmentBytes: 4096, HWCheckpointInterval: time.Hour, DisableAutoClean: true})
+	require.NoError(t, err)
+	cl := reopened.(*commitLog)
+	writes = countHWWrites(cl)
+	syncs := countCheckpointSyncs(cl)
+	require.NoError(t, cl.checkpointHW(tickWriteRetryBudget))
+	require.Zero(t, writes.Load(), "an unchanged checkpoint was rewritten")
+	require.Zero(t, syncs.Load(), "an unchanged log was synced")
+
+	_, err = reopened.Append([]*Message{{Value: []byte("v")}})
+	require.NoError(t, err)
+	reopened.SetHighWatermark(3)
+	require.NoError(t, cl.checkpointHW(tickWriteRetryBudget))
+	require.Equal(t, int32(1), writes.Load())
+	require.Equal(t, int32(1), syncs.Load())
+	require.NoError(t, reopened.Close())
+	require.Equal(t, "3", hwOnDisk(t, path))
+}
+
+func TestAReopenedLogRewritesACheckpointOpenClamped(t *testing.T) {
+	path := tempDir(t)
+	l, writes := tickingLog(t, path)
+	settledWrites(t, writes, 1)
+	require.NoError(t, l.Close())
+	require.NoError(t, os.WriteFile(filepath.Join(path, hwFileName), []byte("40"), 0o644))
+
+	reopened, err := New(Options{Path: path, MaxSegmentBytes: 4096, HWCheckpointInterval: time.Hour, DisableAutoClean: true})
+	require.NoError(t, err)
+	cl := reopened.(*commitLog)
+	require.NoError(t, cl.checkpointHW(tickWriteRetryBudget))
+	require.Equal(t, "2", hwOnDisk(t, path))
+	require.NoError(t, reopened.Close())
+}
+
+func holdEveryTickSlot() (release func()) {
+	for range cap(tickCheckpointSlots) {
+		tickCheckpointSlots <- struct{}{}
+	}
+	return func() {
+		for range cap(tickCheckpointSlots) {
+			<-tickCheckpointSlots
+		}
+	}
+}
+
+func TestATickWaitsForAFreeSlotBeforeItsIO(t *testing.T) {
+	release := holdEveryTickSlot()
+	l, writes := tickingLog(t, tempDir(t))
+	syncs := countCheckpointSyncs(l)
+	time.Sleep(200 * time.Millisecond)
+	require.Zero(t, writes.Load(), "a tick wrote with every slot taken")
+	require.Zero(t, syncs.Load(), "a tick synced with every slot taken")
+
+	release()
+	settledWrites(t, writes, 1)
+	require.NoError(t, l.Close())
+}
+
+func TestAnIdleTickTakesNoSlot(t *testing.T) {
+	path := tempDir(t)
+	l, writes := tickingLog(t, path)
+	settledWrites(t, writes, 1)
+	require.NoError(t, l.Close())
+	reopened, err := New(Options{Path: path, MaxSegmentBytes: 4096, HWCheckpointInterval: time.Hour, DisableAutoClean: true})
+	require.NoError(t, err)
+	cl := reopened.(*commitLog)
+	t.Cleanup(func() { _ = reopened.Close() })
+
+	release := holdEveryTickSlot()
+	defer release()
+	ticked := make(chan struct{})
+	go func() {
+		cl.checkpointHWTick()
+		close(ticked)
+	}()
+	select {
+	case <-ticked:
+	case <-time.After(5 * time.Second):
+		t.Fatal("an idle tick waited for a slot")
+	}
+}
+
+func TestCloseIsNotHeldByATickWaitingForASlot(t *testing.T) {
+	path := tempDir(t)
+	release := holdEveryTickSlot()
+	defer release()
+	l, _ := tickingLog(t, path)
+	time.Sleep(50 * time.Millisecond)
+
+	closed := make(chan error, 1)
+	go func() { closed <- l.Close() }()
+	select {
+	case err := <-closed:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close waited on a tick that was waiting for a slot")
+	}
+	require.Equal(t, "2", hwOnDisk(t, path))
 }
 
 func TestTheFirstCheckpointWaitsHalfAnInterval(t *testing.T) {
