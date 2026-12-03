@@ -5,6 +5,22 @@ compaction. Extracted from [liftbridge-io/liftbridge](https://github.com/liftbri
 internal commitlog package in June 2024; this changelog covers the standalone
 library from that fork onward.
 
+## v0.109.1 — 2026-12-03
+
+### Fixed
+
+- **Opening thousands of logs at once no longer exhausts the process's OS
+  threads.** A reopened log's first checkpoint tick always fsynced its active
+  segment and rewrote a high-watermark file that already said the same thing.
+  A siderum coordinator reopening ~15k logs on Windows had ~10k of those
+  writes in a syscall at once and died with `fatal error: thread exhaustion`
+  (reported by wings). Two changes fix it:
+  - Open now treats the checkpoint it read as current, unless it had to clamp
+    it, so an unchanged log's ticks do no I/O.
+  - A tick that has work waits for one of 64 process-wide slots before its
+    fsync and rename. A waiting tick holds no thread and gives way to Close.
+    `SyncAll` and `Close` do not take a slot.
+
 ## v0.109.0 — 2026-12-01
 
 ### Fixed
