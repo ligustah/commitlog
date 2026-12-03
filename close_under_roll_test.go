@@ -95,6 +95,31 @@ func TestASegmentRolledWhileTheLogClosesIsStillClosed(t *testing.T) {
 	}
 }
 
+func TestARollAfterTheCloseWalkInstallsNothing(t *testing.T) {
+	dir := tempDir(t)
+	l, err := New(Options{Path: dir, MaxSegmentBytes: 256})
+	require.NoError(t, err)
+	cl := l.(*commitLog)
+	_, err = cl.Append([]*Message{{Value: []byte("v")}})
+	require.NoError(t, err)
+	require.NoError(t, cl.Close())
+
+	cl.appendMu.Lock()
+	err = cl.split(cl.activeSegment())
+	cl.appendMu.Unlock()
+	require.ErrorIs(t, err, ErrCommitLogClosed)
+
+	cl.mu.RLock()
+	for _, seg := range cl.segments {
+		seg.RLock()
+		closed := seg.closed
+		seg.RUnlock()
+		require.True(t, closed, "segment %d was installed after the close", seg.BaseOffset)
+	}
+	cl.mu.RUnlock()
+	require.NoError(t, os.RemoveAll(dir))
+}
+
 // The same invariant from the other side: the calls that BUILD a segment must
 // refuse a log whose segments have already been closed.
 //

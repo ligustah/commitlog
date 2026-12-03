@@ -592,7 +592,7 @@ run_guard "roll refuses a closed log" commitlog.go \
 		// The log closed underneath this append. Do not publish into a set that' \
   '	if l.segmentsClosed && false {
 		// The log closed underneath this append. Do not publish into a set that' \
-  '^TestASegmentRolledWhileTheLogClosesIsStillClosed$'
+  '^TestARollAfterTheCloseWalkInstallsNothing$'
 
 # Copy-on-write, not a conditional: Segments() hands out the slice HEADER, so
 # writing an element in place races every lock-free reader holding a snapshot.
