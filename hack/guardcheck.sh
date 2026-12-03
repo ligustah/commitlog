@@ -1899,7 +1899,12 @@ run_guard "the directory stays claimed while a write can land in it" commitlog.g
 # An idle log costs its tick nothing: no sync, no rewrite of a watermark the
 # file already says. The generation, not the value, is what "already says"
 # compares, so a watermark cut and raised back to the same number is written.
-run_guard "an idle log is not synced" commitlog.go   $'\tif l.checkpointed != nil && *l.checkpointed == now {' $'\tif false && l.checkpointed != nil && *l.checkpointed == now {'   '^TestAnIdleLogDoesNotRewriteItsCheckpoint$'
+run_guard "an idle log is not synced" commitlog.go   $'\tif l.checkpointed.is(now) {' $'\tif false && l.checkpointed.is(now) {'   '^TestAReopenedLogDoesNoCheckpointIOUntilSomethingChanges$'
+run_guard "open trusts the checkpoint it read" commitlog.go   $'\t\t\tl.hw = hw\n\t\t\thwFileRead = true\n' $'\t\t\tl.hw = hw\n'   '^TestAReopenedLogDoesNoCheckpointIOUntilSomethingChanges$'
+run_guard "open does not trust a checkpoint it clamped" commitlog.go   $'\t\tl.hw = newest\n\t\treturn nil\n\t}\n\tif hwFileRead {' $'\t\tl.hw = newest\n\t}\n\tif hwFileRead {'   '^TestAReopenedLogRewritesACheckpointOpenClamped$'
+run_guard "an idle tick takes no slot" commitlog.go   $'\tif l.checkpointIsCurrent() {' $'\tif false && l.checkpointIsCurrent() {'   '^TestAnIdleTickTakesNoSlot$'
+run_guard "a tick waits for a slot before its I/O" commitlog.go   $'\tselect {\n\tcase tickCheckpointSlots <- struct{}{}:\n\tcase <-l.closed:\n\t\treturn\n\t}\n\tdefer func() { <-tickCheckpointSlots }()\n' ''   '^TestATickWaitsForAFreeSlotBeforeItsIO$'
+run_guard "a tick waiting for a slot gives way to close" commitlog.go   $'\tcase tickCheckpointSlots <- struct{}{}:\n\tcase <-l.closed:\n\t\treturn\n\t}' $'\tcase tickCheckpointSlots <- struct{}{}:\n\t}'   '^TestCloseIsNotHeldByATickWaitingForASlot$'
 run_guard "an unchanged watermark is not rewritten" commitlog.go   $'\tif !l.checkpointed.covers(now.gen) {' $'\tif true {'   '^TestAnIdleLogDoesNotRewriteItsCheckpoint$'
 run_guard "a tick records what its sync covered" commitlog.go   $'\tl.checkpointed = &now\n\treturn nil' $'\treturn nil'   '^TestAnIdleLogDoesNotRewriteItsCheckpoint$'
 run_guard "the watermark generation moves with the watermark" commitlog.go   $'\tl.hwGen++\n\tfor r, ch := range l.hwWaiters {' $'\tfor r, ch := range l.hwWaiters {'   '^TestAWatermarkBackAtTheSameValueIsCheckpointedAgain$'
