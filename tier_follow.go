@@ -56,7 +56,7 @@ func (l *commitLog) followTierLocked(minOffset int64) (int, []TierObject, error)
 	if closed {
 		return 0, nil, ErrCommitLogClosed
 	}
-	swaps := planTierSwaps(segs, objs, minOffset, l.HighWatermark(), l.tierWritable)
+	swaps := planTierSwaps(segs, objs, minOffset, l.tierWritable)
 	freed := 0
 	for _, sw := range swaps {
 		n, err := l.applyTierSwap(sw)
@@ -83,7 +83,7 @@ func (l *commitLog) followTierLocked(minOffset int64) (int, []TierObject, error)
 }
 
 // planTierSwaps decides which runs of segs to replace by which runs of objs.
-func planTierSwaps(segs []*segment, objs []TierObject, minOffset, hw int64,
+func planTierSwaps(segs []*segment, objs []TierObject, minOffset int64,
 	writable func(string) bool) []tierSwap {
 
 	byBase := make(map[int64]int, len(objs))
@@ -105,7 +105,7 @@ func planTierSwaps(segs []*segment, objs []TierObject, minOffset, hw int64,
 
 		if k, ok := byBase[s.BaseOffset]; ok {
 			if j, m, ok := coveredRun(segs, objs, i, k); ok {
-				if sw, eligible := swapFor(segs[i:j], objs[k:m+1], minOffset, hw, segs[j].BaseOffset); eligible {
+				if sw, eligible := swapFor(segs[i:j], objs[k:m+1], minOffset); eligible {
 					if sw.old != nil {
 						swaps = append(swaps, sw)
 					}
@@ -113,7 +113,7 @@ func planTierSwaps(segs []*segment, objs []TierObject, minOffset, hw int64,
 					continue
 				}
 			}
-			if sw, ok := splitRun(segs, objs, i, k, min(minOffset, hw+1)); ok {
+			if sw, ok := splitRun(segs, objs, i, k, minOffset); ok {
 				// The cut leaves a local segment behind, which ends the prefix.
 				return append(swaps, sw)
 			}
@@ -196,12 +196,9 @@ func localSealed(s *segment) bool {
 }
 
 // swapFor decides whether the segments old may be replaced by objs, which cover
-// exactly their offsets up to end. A nil old in an eligible result means they
-// already are those objects.
-func swapFor(old []*segment, objs []TierObject, minOffset, hw, end int64) (tierSwap, bool) {
-	if end > hw+1 {
-		return tierSwap{}, false
-	}
+// exactly their offsets. A nil old in an eligible result means they already are
+// those objects.
+func swapFor(old []*segment, objs []TierObject, minOffset int64) (tierSwap, bool) {
 	same := len(old) == len(objs)
 	for t, s := range old {
 		s.RLock()

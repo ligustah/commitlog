@@ -2765,7 +2765,7 @@ run_guard "a strip on a log without compaction is opt-in" clean.go   $'	stripOnl
 # its predecessor published.
 run_guard "a follower drops a segment without its objects" tier_state.go   $'\t\treturn s.deleteLocal()'   $'\t\treturn s.Delete()'   '^TestAFollowerNeverDeletesTheOwnersObjects$'
 run_guard "a reopen seals what it opens" commitlog.go   $'\t\ts.sealed = true'   $'\t\t_ = s.sealed'   '^TestAReopenedLogStillOffloads$'
-run_guard "a follower swaps nothing above its high watermark" tier_follow.go   $'\tif end > hw+1 {'   $'\tif false {'   '^TestAFollowerSwapsNothingAboveItsHighWatermark$'
+run_guard "a follower swaps nothing above its high watermark" commitlog.go   $'\tminOffset = min(minOffset, l.HighWatermark()+1)'   $'\t_ = min(minOffset, l.HighWatermark()+1)'   '^TestAFollowerSwapsNothingAboveItsHighWatermark$'
 run_guard "a follower follows the owner's retention" tier_follow.go   $'\t\t\tswaps = append(swaps, tierSwap{old: []*segment{s}})'   $'\t\t\t_ = s'   '^TestAFollowerFollowsTheOwnersRetention$'
 run_guard "a follower cuts the segment a run ends inside" tier_follow.go   $'\t\t\tif sw, ok := splitRun(segs, objs, i, k, min(minOffset, hw+1)); ok {'   $'\t\t\tif sw, ok := splitRun(segs, objs, i, k, min(minOffset, hw+1)); ok && false {'   '^TestAFollowerSwapsAcrossDifferentBoundaries$'
 run_guard "a publish names the entries it has not adopted" manifest.go   $'\t\tentries := append(append([]TierObject{}, byTier[t.Name]...), keep...)'   $'\t\tentries := append([]TierObject{}, byTier[t.Name]...)'   '^TestANewOwnerAdoptsInsteadOfUploading$'
