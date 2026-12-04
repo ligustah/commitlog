@@ -205,6 +205,19 @@ func (l *commitLog) tierWritable(name string) bool {
 	return !l.tierReadOnly[name]
 }
 
+// deleteSegment deletes s, and leaves its store objects in place when they are
+// in a tier this log does not own: a follower dropping a segment must not
+// delete what the owner is serving.
+func (l *commitLog) deleteSegment(s *segment) error {
+	s.RLock()
+	foreign := s.isOffloaded() && !l.tierWritable(s.tier)
+	s.RUnlock()
+	if foreign {
+		return s.deleteLocal()
+	}
+	return s.Delete()
+}
+
 // readOnlyTierSet is the set of tiers this log may not write to, taken once so
 // a pass sees one consistent answer: a flag flipped halfway through would
 // otherwise let a pass skip a tier's retention and rewrite its segments in the

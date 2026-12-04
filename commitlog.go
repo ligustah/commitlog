@@ -1311,7 +1311,7 @@ func (l *commitLog) resolveSegmentOverlaps() error {
 			}
 			continue
 		}
-		if err := s.Delete(); err != nil {
+		if err := l.deleteSegment(s); err != nil {
 			return errors.Wrap(err, "remove overlapping segment")
 		}
 	}
@@ -2769,13 +2769,13 @@ func (l *commitLog) Truncate(offset int64) error {
 	// finished anyway.
 	deleted := 0
 	for i := idx + 1; i < len(snapshot); i++ {
-		if err := snapshot[i].Delete(); err != nil {
+		if err := l.deleteSegment(snapshot[i]); err != nil {
 			return err
 		}
 		deleted++
 	}
 	if !replace {
-		if err := seg.Delete(); err != nil {
+		if err := l.deleteSegment(seg); err != nil {
 			return err
 		}
 		deleted++
@@ -3124,7 +3124,7 @@ func (l *commitLog) TruncateBefore(minOffset int64) error {
 	// already correct and already published, and what is left on disk is a
 	// retention pass that did not finish, which the next one repeats.
 	for i := 0; i < boundaryIdx; i++ {
-		if err := oldSegments[i].Delete(); err != nil {
+		if err := l.deleteSegment(oldSegments[i]); err != nil {
 			return err
 		}
 	}
@@ -3140,7 +3140,7 @@ func (l *commitLog) TruncateBefore(minOffset int64) error {
 			// with no error anywhere.
 			boundary.SupersededBy(trimmed)
 		}
-		if err := boundary.Delete(); err != nil {
+		if err := l.deleteSegment(boundary); err != nil {
 			return err
 		}
 	}

@@ -3524,7 +3524,14 @@ func (s *segment) dropIfUnpublished() {
 	}
 }
 
-func (s *segment) Delete() error {
+// Delete removes the segment and everything it owns, store objects included.
+func (s *segment) Delete() error { return s.delete(true) }
+
+// deleteLocal removes the segment's local files and leaves its store objects
+// alone, for a log that does not own the tier they are in.
+func (s *segment) deleteLocal() error { return s.delete(false) }
+
+func (s *segment) delete(objects bool) error {
 	s.Lock()
 	defer s.Unlock()
 	// closeDiscarding, not close: everything this segment owns is unlinked
@@ -3569,14 +3576,11 @@ func (s *segment) Delete() error {
 		return closeErr
 	}
 	if s.isOffloaded() {
-		if err := s.store.Delete(s.storeKey); err != nil {
-			return errors.Wrap(err, "delete offloaded object")
-		}
-		// Option 2: the index is an object too — remove it (retention reclaims the
-		// store).
-		if s.indexKey != "" {
-			if err := s.store.Delete(s.indexKey); err != nil {
-				return errors.Wrap(err, "delete offloaded index object")
+		if objects {
+			for _, key := range s.objectKeysLocked() {
+				if err := s.store.Delete(key); err != nil {
+					return errors.Wrapf(err, "delete offloaded object %s", key)
+				}
 			}
 		}
 	} else if exists(s.backing.Name()) {
