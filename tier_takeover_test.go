@@ -1,6 +1,8 @@
 package commitlog
 
 import (
+	"fmt"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -99,4 +101,43 @@ func TestTheSweepSparesObjectsWaitingToBeReclaimed(t *testing.T) {
 	orphans, err := p.owner.UnreferencedObjects()
 	require.NoError(t, err)
 	require.Empty(t, orphans)
+}
+
+// A record above the high watermark can still be truncated and rewritten by a
+// new leader, and replicas adopt a tier object by its offset range. So the owner
+// uploads nothing past what is committed, however far minOffset reaches, and
+// uploads it once the watermark catches up.
+func TestTheTierHoldsNothingAboveTheHighWatermark(t *testing.T) {
+	root := tempDir(t)
+	store, err := NewFileSegmentStore(filepath.Join(root, "store"))
+	require.NoError(t, err)
+	l, cleanup := setupWithOptions(t, Options{
+		Path: filepath.Join(root, "log"), MaxSegmentBytes: 64,
+		Tiers: oneTier(store), DisableAutoClean: true,
+	})
+	defer cleanup()
+	var last int64
+	for i := 0; i < 24; i++ {
+		offs, err := l.Append([]*Message{{Key: []byte(fmt.Sprintf("k%d", i)), Value: []byte("padding value")}})
+		require.NoError(t, err)
+		last = offs[0]
+	}
+	const hw = 5
+	l.SetHighWatermark(hw)
+
+	_, err = l.OffloadBefore(last)
+	require.NoError(t, err)
+	tier, err := l.TierManifest()
+	require.NoError(t, err)
+	require.NotEmpty(t, tier, "the committed prefix still offloads")
+	for _, o := range tier {
+		require.LessOrEqual(t, o.LastOffset, int64(hw), "object %s holds uncommitted records", o.LogKey)
+	}
+
+	l.SetHighWatermark(last)
+	_, err = l.OffloadBefore(last)
+	require.NoError(t, err)
+	tier, err = l.TierManifest()
+	require.NoError(t, err)
+	require.Greater(t, tier[len(tier)-1].LastOffset, int64(hw))
 }

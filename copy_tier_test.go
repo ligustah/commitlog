@@ -61,6 +61,7 @@ func copyTierSource(t *testing.T, root string) (*FileSegmentStore, []int64, map[
 		offs = append(offs, written[0])
 		want[written[0]] = v
 	}
+	l.SetHighWatermark(l.NewestOffset())
 	n, err := l.OffloadBefore(l.NewestOffset())
 	require.NoError(t, err)
 	require.Positive(t, n, "nothing was offloaded, so there is no tier to copy")

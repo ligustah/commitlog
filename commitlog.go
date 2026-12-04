@@ -2872,7 +2872,14 @@ func (l *commitLog) Truncate(offset int64) error {
 // minOffset to the log's primary tier. See the interface doc.
 func (l *commitLog) OffloadBefore(minOffset int64) (int, error) {
 	tier, ok := l.primaryTier()
-	if !ok || minOffset <= 0 {
+	if !ok {
+		return 0, nil
+	}
+	// An object in the tier is trusted by offset range: replicas adopt it in
+	// place of their own copy. A record above the high watermark can still be
+	// truncated and rewritten by a new leader, so it never enters the tier.
+	minOffset = min(minOffset, l.HighWatermark()+1)
+	if minOffset <= 0 {
 		return 0, nil
 	}
 	l.cleanMu.Lock()

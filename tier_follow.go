@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -57,14 +56,7 @@ func (l *commitLog) followTierLocked(minOffset int64) (int, []TierObject, error)
 	if closed {
 		return 0, nil, ErrCommitLogClosed
 	}
-	// A follower takes nothing it has not committed. An owner's log is the one
-	// the high watermark is computed FROM, and right after a takeover it can lag
-	// the offsets its predecessor already uploaded.
-	hw := int64(math.MaxInt64 - 1)
-	if tier, ok := l.primaryTier(); ok && !l.tierWritable(tier.Name) {
-		hw = l.HighWatermark()
-	}
-	swaps := planTierSwaps(segs, objs, minOffset, hw, l.tierWritable)
+	swaps := planTierSwaps(segs, objs, minOffset, l.HighWatermark(), l.tierWritable)
 	freed := 0
 	for _, sw := range swaps {
 		n, err := l.applyTierSwap(sw)

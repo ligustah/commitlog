@@ -108,6 +108,7 @@ func TestOpeningAnOffloadedTierReadsNoLogObjects(t *testing.T) {
 				_, aerr := l.Append(batch)
 				require.NoError(t, aerr)
 			}
+			l.SetHighWatermark(l.NewestOffset())
 			offloaded, err := l.OffloadBefore(l.NewestOffset())
 			require.NoError(t, err)
 			require.Greater(t, offloaded, 0, "nothing was offloaded, so this proves nothing")

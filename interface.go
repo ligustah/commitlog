@@ -475,7 +475,9 @@ type CommitLog interface {
 	TruncateBefore(minOffset int64) error
 
 	// OffloadBefore moves the log bytes of every sealed segment entirely below
-	// minOffset (LastOffset < minOffset) into the log's primary tier,
+	// minOffset (LastOffset < minOffset) into the log's primary tier, never
+	// past the high watermark: a log that never calls SetHighWatermark offloads
+	// nothing,
 	// freeing local log-file space while the data stays readable through the
 	// store. The index stays local and the active segment is never offloaded.
 	// It is a no-op (returns 0) when no tier is configured. Returns the

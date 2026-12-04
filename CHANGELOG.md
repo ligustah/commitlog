@@ -5,6 +5,25 @@ compaction. Extracted from [liftbridge-io/liftbridge](https://github.com/liftbri
 internal commitlog package in June 2024; this changelog covers the standalone
 library from that fork onward.
 
+## v0.111.0 — 2026-12-04
+
+### Breaking
+
+- **`OffloadBefore` never puts a record above the high watermark into the
+  tier.** `minOffset` is capped at `HighWatermark()+1`, for the owner's uploads,
+  a new owner's adoption and a follower's swaps alike. A log that never calls
+  `SetHighWatermark` now offloads nothing; call it with the newest offset if the
+  log is its own authority.
+
+### Fixed
+
+- **A leader change can no longer put rewritten offsets under a stale object.**
+  Replicas adopt a tier object by its offset range. An owner whose watermark
+  lagged by more than `LocalRetentionAge` uploaded records that were not yet
+  committed. A new leader could then truncate those offsets and write different
+  bytes at them, and its takeover, and every follower, would adopt the old
+  object over its own records (reported by durable_streams).
+
 ## v0.110.0 — 2026-12-04
 
 Replicas that share a tier store no longer each keep their own copy of the cold
