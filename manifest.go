@@ -266,15 +266,97 @@ func (l *commitLog) publishTierManifests(tiers []Tier, retiring []int64, pending
 		if !l.tierWritable(t.Name) {
 			continue
 		}
-		body, err := json.Marshal(tierManifest{Version: manifestVersion, Segments: byTier[t.Name]})
+		keep, drop, err := l.carriedEntries(t, objs)
+		if err != nil {
+			return errors.Wrapf(err, "read tier manifest for tier %s", t.Name)
+		}
+		entries := append(append([]TierObject{}, byTier[t.Name]...), keep...)
+		sort.Slice(entries, func(i, j int) bool { return entries[i].BaseOffset < entries[j].BaseOffset })
+		body, err := json.Marshal(tierManifest{Version: manifestVersion, Segments: entries})
 		if err != nil {
 			return errors.Wrapf(err, "encode tier manifest for tier %s", t.Name)
 		}
 		if err := t.Store.Put(manifestKey, bytes.NewReader(body), int64(len(body))); err != nil {
 			return errors.Wrapf(err, "put tier manifest for tier %s", t.Name)
 		}
+		l.tierMu.Lock()
+		l.tierCarried[t.Name] = keep
+		delete(l.tierCarryStale, t.Name)
+		l.tierMu.Unlock()
+		var reclaim []pendingReclaim
+		for _, o := range drop {
+			for _, key := range o.objectKeys() {
+				reclaim = append(reclaim, pendingReclaim{tier: t.Name, key: key})
+			}
+		}
+		l.queueReclaim(reclaim)
 	}
 	return nil
+}
+
+// carriedEntries returns the entries tier t's manifest must go on naming besides
+// this log's own, and the carried ones this publish lets go of. own is every
+// entry this log is publishing, in any tier.
+//
+// A carried entry is one a previous owner published that this log has not
+// adopted. Leaving it out would orphan its objects and lose the only record of
+// what they hold, so it is named until this log adopts it, publishes its own
+// copy of any of its offsets, or retention passes it — the last two make its
+// objects garbage, and they are reclaimed like a rewrite's.
+func (l *commitLog) carriedEntries(t Tier, own []TierObject) (keep, drop []TierObject, err error) {
+	ownKeys := make(map[string]bool, len(own))
+	for _, o := range own {
+		ownKeys[o.LogKey] = true
+	}
+	l.tierMu.RLock()
+	stale := l.tierCarryStale[t.Name]
+	carried := l.tierCarried[t.Name]
+	queued := make(map[string]bool, len(l.reclaim))
+	for _, e := range l.reclaim {
+		queued[e.key] = true
+	}
+	l.tierMu.RUnlock()
+	if stale {
+		stored, err := readTierManifest(t.Store)
+		if err != nil {
+			return nil, nil, err
+		}
+		// What this log itself superseded is already queued, with the pin that
+		// keeps it alive for the readers still on it.
+		carried = nil
+		for _, o := range stored {
+			if !ownKeys[o.LogKey] && !queued[o.LogKey] {
+				carried = append(carried, o)
+			}
+		}
+	}
+	l.mu.RLock()
+	floor := int64(-1)
+	if len(l.segments) > 0 {
+		floor = l.segments[0].BaseOffset
+	}
+	l.mu.RUnlock()
+	for _, c := range carried {
+		switch {
+		case ownKeys[c.LogKey]:
+		case c.EndOffset <= floor || overlapsAny(c, own):
+			if !queued[c.LogKey] {
+				drop = append(drop, c)
+			}
+		default:
+			keep = append(keep, c)
+		}
+	}
+	return keep, drop, nil
+}
+
+func overlapsAny(c TierObject, objs []TierObject) bool {
+	for _, o := range objs {
+		if c.BaseOffset < o.EndOffset && o.BaseOffset < c.EndOffset {
+			return true
+		}
+	}
+	return false
 }
 
 // fillEndOffsets sets each entry's EndOffset to the base of the segment that

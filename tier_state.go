@@ -257,9 +257,23 @@ func (l *commitLog) SetTierReadOnly(tier string, readOnly bool) error {
 		return err
 	}
 	l.tierMu.Lock()
+	if l.tierReadOnly[tier] != readOnly {
+		// Whatever the store holds now was written by someone else, and this log
+		// has to learn it before its first publish there drops it.
+		l.tierCarryStale[tier] = true
+		delete(l.tierCarried, tier)
+	}
 	l.tierReadOnly[tier] = readOnly
 	l.tierMu.Unlock()
 	return nil
+}
+
+func allTiers(tiers []Tier) map[string]bool {
+	m := make(map[string]bool, len(tiers))
+	for _, t := range tiers {
+		m[t.Name] = true
+	}
+	return m
 }
 
 // errTierReadOnly is returned by anything that would write to a store this log
@@ -420,6 +434,10 @@ func (l *commitLog) UnreferencedObjects() ([]StoreObject, error) {
 	if !l.hasTier() {
 		return nil, nil
 	}
+	// Under cleanMu, so no offload or rewrite of this log is between uploading
+	// an object and publishing the manifest that names it.
+	l.cleanMu.Lock()
+	defer l.cleanMu.Unlock()
 
 	// Live means named by the STORE'S MANIFEST or read by one of this log's
 	// segments — the union, because each alone is wrong in a different way.
@@ -467,6 +485,13 @@ func (l *commitLog) UnreferencedObjects() ([]StoreObject, error) {
 		s.RUnlock()
 	}
 	l.mu.RUnlock()
+	// Queued objects are this log's own garbage, and the queue holds them back
+	// for the readers still on them; a sweep must not delete around that.
+	l.tierMu.RLock()
+	for _, e := range l.reclaim {
+		referenced[e.key] = true
+	}
+	l.tierMu.RUnlock()
 
 	// Listed per tier and compared against the WHOLE live set rather than that
 	// tier's slice of it. Keys are allocated per upload and never reused, so a

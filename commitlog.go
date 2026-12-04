@@ -332,6 +332,13 @@ type commitLog struct {
 	// name absent from the map is writable.
 	tierMu       sync.RWMutex
 	tierReadOnly map[string]bool
+	// tierCarried holds, per tier, the manifest entries a previous owner wrote
+	// that this log has neither adopted nor superseded; each publish names them
+	// again. A tier in tierCarryStale has to have its store manifest read to
+	// learn them, because this log came to own it since it last published there.
+	// Under tierMu.
+	tierCarried    map[string][]TierObject
+	tierCarryStale map[string]bool
 	// dirLock is this log's exclusive claim on its directory, held from New
 	// until the last write of a shutdown lands. Released under l.mu.
 	dirLock *dirLock
@@ -936,9 +943,13 @@ func New(opts Options) (_ CommitLog, err error) {
 		// log's very first append as already durable and skip its flush.
 		syncDurable:  -1,
 		tierReadOnly: readOnlyTiers(opts.Tiers),
-		dirLock:      lock,
-		writeHWFile:  atomicWriteFileWithin,
-		syncBacking:  segmentBacking.Sync,
+		// Every tier starts stale: what the store holds that this log did not
+		// write is only known by reading it.
+		tierCarried:    map[string][]TierObject{},
+		tierCarryStale: allTiers(opts.Tiers),
+		dirLock:        lock,
+		writeHWFile:    atomicWriteFileWithin,
+		syncBacking:    segmentBacking.Sync,
 	}
 	// Set here rather than passed to newCompactCleaner because it closes over the
 	// log the cleaner belongs to, which does not exist until this line.
@@ -2864,15 +2875,26 @@ func (l *commitLog) OffloadBefore(minOffset int64) (int, error) {
 	if !ok || minOffset <= 0 {
 		return 0, nil
 	}
-	if !l.tierWritable(tier.Name) {
-		// Nothing offloaded, and not an error. A process that does not own the
-		// tier is expected to call this on the same schedule as one that does
-		// and simply do nothing; failing would make every caller special-case
-		// its own role, and make a role change a source of spurious errors.
-		return 0, nil
-	}
 	l.cleanMu.Lock()
 	defer l.cleanMu.Unlock()
+	if !l.tierWritable(tier.Name) {
+		// A log that does not own the tier frees what the owner has already put
+		// there, on the same schedule and writing nothing.
+		n, _, err := l.followTierLocked(minOffset)
+		return n, err
+	}
+	// A new owner adopts what its predecessor uploaded before uploading its own
+	// copy of the same offsets, and uploads nothing over an entry it could not
+	// adopt yet: superseding it would delete objects a follower may be serving
+	// with nothing to swap to.
+	adopted := 0
+	var unadopted []TierObject
+	if l.carryingForeignEntries(tier.Name) {
+		var err error
+		if adopted, unadopted, err = l.followTierLocked(minOffset); err != nil {
+			return adopted, err
+		}
+	}
 	// Snapshot the sealed segments (everything but the active one) under the
 	// read lock; offloadTo mutates a segment internally but does not touch the
 	// segment LIST, so it runs without the write lock and stays concurrent with
@@ -2881,13 +2903,14 @@ func (l *commitLog) OffloadBefore(minOffset int64) (int, error) {
 	var targets []*segment
 	for i := 0; i < len(l.segments)-1; i++ {
 		s := l.segments[i]
-		if !s.isOffloaded() && s.LastOffset() >= 0 && s.LastOffset() < minOffset {
+		if !s.isOffloaded() && s.LastOffset() >= 0 && s.LastOffset() < minOffset &&
+			!overlapsAny(TierObject{BaseOffset: s.BaseOffset, EndOffset: l.segments[i+1].BaseOffset}, unadopted) {
 			targets = append(targets, s)
 		}
 	}
 	l.mu.RUnlock()
 
-	n := 0
+	n := adopted
 	for _, s := range targets {
 		// Gate on convergence: never offload a segment that still owes a block
 		// consolidation rewrite. Offload is a pure byte copy, so a fragmented
