@@ -52,6 +52,7 @@ func TestTheManifestLayoutBeforeRecordsIsRefused(t *testing.T) {
 			LogKey:      logKey,
 			FirstOffset: 0,
 			LastOffset:  9,
+			EndOffset:   10,
 		}},
 	})
 	require.NoError(t, err)
@@ -63,6 +64,40 @@ func TestTheManifestLayoutBeforeRecordsIsRefused(t *testing.T) {
 			"would report holding zero records to the MaxLogMessages budget")
 	require.Contains(t, err.Error(), "version 3",
 		"the error must name the version found")
+}
+
+// The layout before TierObject.EndOffset is refused too. Without it a follower
+// cannot tell a gapless run of objects from one with a segment the owner kept
+// local in between, and would swap its own copy of that segment for nothing.
+//
+// The fixture carries an EndOffset anyway, so the version is the only thing
+// wrong with it: a reader that checked only the field would accept it.
+func TestTheManifestLayoutBeforeEndOffsetIsRefused(t *testing.T) {
+	dir := tempDir(t)
+	defer remove(t, dir)
+
+	store, err := NewFileSegmentStore(filepath.Join(dir, "store"))
+	require.NoError(t, err)
+
+	logKey, _, _ := newStoreKeys(0)
+	body, err := json.Marshal(tierManifest{
+		Version: 4,
+		Segments: []TierObject{{
+			BaseOffset:  0,
+			Tier:        defaultTierName,
+			LogKey:      logKey,
+			FirstOffset: 0,
+			LastOffset:  9,
+			EndOffset:   10,
+			Records:     10,
+		}},
+	})
+	require.NoError(t, err)
+	require.NoError(t, store.Put(manifestKey, bytes.NewReader(body), int64(len(body))))
+
+	_, err = readTierManifest(store)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "version 4")
 }
 
 // And the count survives the manifest, which is the whole reason the version

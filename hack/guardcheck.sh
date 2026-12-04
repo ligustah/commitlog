@@ -728,10 +728,10 @@ run_guard "reopen resolves segment overlaps" commitlog.go   '	if err := l.resolv
 # coverage depend on how loaded the machine was -- see the header comment in
 # truncate_lock_determinism_test.go.
 run_guard "TruncateBefore unlinks outside the lock" commitlog.go   '	for i := 0; i < boundaryIdx; i++ {
-		if err := oldSegments[i].Delete(); err != nil {'   '	l.mu.Lock()
+		if err := l.deleteSegment(oldSegments[i]); err != nil {'   '	l.mu.Lock()
 	defer l.mu.Unlock()
 	for i := 0; i < boundaryIdx; i++ {
-		if err := oldSegments[i].Delete(); err != nil {'   '^TestATruncateBeforeUnlinksWithTheSegmentLockAvailable$'
+		if err := l.deleteSegment(oldSegments[i]); err != nil {'   '^TestATruncateBeforeUnlinksWithTheSegmentLockAvailable$'
 
 # An append can roll while the truncation has the lock down, and the surviving
 # list it publishes has to carry what split() appended. Losing it drops records
@@ -748,14 +748,14 @@ run_guard "TruncateBefore carries segments rolled under it" commitlog.go   '	if 
 # doing so. Observed the same way -- the unlink asks whether the lock is free.
 run_guard "truncate unlinks outside the lock" commitlog.go   '	deleted := 0
 	for i := idx + 1; i < len(snapshot); i++ {
-		if err := snapshot[i].Delete(); err != nil {
+		if err := l.deleteSegment(snapshot[i]); err != nil {
 			return err
 		}
 		deleted++
 	}'   '	deleted := 0
 	l.mu.Lock()
 	for i := idx + 1; i < len(snapshot); i++ {
-		if err := snapshot[i].Delete(); err != nil {
+		if err := l.deleteSegment(snapshot[i]); err != nil {
 			l.mu.Unlock()
 			return err
 		}
@@ -1312,7 +1312,7 @@ run_guard "offloading drops the local table" segment.go   '	removeLocalBlockTabl
 # index of every tiered segment on every boot, costing a download of the index
 # object on the next read of each. Nothing else notices: the log opens, serves,
 # and is correct.
-run_guard "an orphan sweep asks the manifest" commitlog.go   '		if !hasLog[stem] && (convErr != nil || !offloaded[int64(base)]) {' '		if !hasLog[stem] && (convErr != nil || !offloaded[int64(base)] || true) {'   '^TestAnOffloadedSegmentsIndexSurvivesOpen$'
+run_guard "an orphan sweep asks the manifest" commitlog.go   '			if !hasLog[stem] && !bound[file.Name()] {' '			if !hasLog[stem] {'   '^TestAnOffloadedSegmentsIndexSurvivesOpen$'
 
 # Five options are defaulted by a test for ZERO, so a negative passes the arm
 # meant to catch a missing value. Two then panic on a background ticker
@@ -2484,7 +2484,8 @@ run_guard "a tiered log stamps its own directory too" descriptor.go   $'	if err 
 # comparison is already correct -- it refuses anything that is not
 # manifestVersion. The defect was never in the check, it was that the number
 # the check defends did not move when the layout under it did.
-run_guard "the manifest version moved with the record count" manifest.go   'const manifestVersion = 4'   'const manifestVersion = 3'   '^TestTheManifestLayoutBeforeRecordsIsRefused$'
+run_guard "the manifest version moved with the record count" manifest.go   'const manifestVersion = 5'   'const manifestVersion = 3'   '^TestTheManifestLayoutBeforeRecordsIsRefused$'
+run_guard "the manifest version moved with the end offset" manifest.go   'const manifestVersion = 5'   'const manifestVersion = 4'   '^TestTheManifestLayoutBeforeEndOffsetIsRefused$'
 
 # A store-backed log will not open without its store. Neutralized by deleting
 # the refusal outright, which is the state #295 left the package in: the rule
