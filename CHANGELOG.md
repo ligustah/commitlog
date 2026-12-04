@@ -16,7 +16,10 @@ durable_streams).
 - **Tier manifest version 5.** `TierObject` gains `EndOffset`: where the
   publishing log's next segment began, so a run of entries can be told apart
   from one with a segment the owner kept local in between. A version 4 manifest
-  is refused; re-offload.
+  is refused, so `New` fails on a log whose tier holds one, and so does
+  `CopyTier`. There is no converter. Deleting the tier's objects is safe only
+  where every record they hold is still local: an offloaded segment's records
+  exist only in the store.
 - **An offloaded segment's local index is named after its log object**
   (`<base>.<upload id>.index`). A directory written by an older build rebuilds
   those indexes from the objects on its first open.
