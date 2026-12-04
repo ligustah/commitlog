@@ -2756,6 +2756,22 @@ run_guard "a strip spec runs on a log without compaction" clean.go   $'	if l.Com
 
 run_guard "a strip on a log without compaction is opt-in" clean.go   $'	stripOnly := !l.Compact && spec.StripUncompacted && spec.StripBelow > 0'   $'	stripOnly := !l.Compact && (spec.StripUncompacted || true) && spec.StripBelow > 0'   '^TestAStripOnlyPassOnANonCompactedLog$'
 
+# ---- shared tier: followers and takeovers ----
+#
+# A follower holds segments over the owner's objects. Every path that drops a
+# segment must leave those objects alone, every swap must stay within what the
+# follower has committed, and a new owner must neither drop nor re-upload what
+# its predecessor published.
+run_guard "a follower drops a segment without its objects" tier_state.go   $'\t\treturn s.deleteLocal()'   $'\t\treturn s.Delete()'   '^TestAFollowerNeverDeletesTheOwnersObjects$'
+run_guard "a reopen seals what it opens" commitlog.go   $'\t\ts.sealed = true'   $'\t\t_ = s.sealed'   '^TestAReopenedLogStillOffloads$'
+run_guard "a follower swaps nothing above its high watermark" tier_follow.go   $'\tif end > hw+1 {'   $'\tif false {'   '^TestAFollowerSwapsNothingAboveItsHighWatermark$'
+run_guard "a follower follows the owner's retention" tier_follow.go   $'\t\t\tswaps = append(swaps, tierSwap{old: []*segment{s}})'   $'\t\t\t_ = s'   '^TestAFollowerFollowsTheOwnersRetention$'
+run_guard "a follower cuts the segment a run ends inside" tier_follow.go   $'\t\t\t\treturn append(swaps, sw)'   $'\t\t\t\treturn swaps'   '^TestAFollowerSwapsAcrossDifferentBoundaries$'
+run_guard "a publish names the entries it has not adopted" manifest.go   $'\t\tentries := append(append([]TierObject{}, byTier[t.Name]...), keep...)'   $'\t\tentries := append([]TierObject{}, byTier[t.Name]...)'   '^TestANewOwnerAdoptsInsteadOfUploading$'
+run_guard "a new owner adopts before it uploads" commitlog.go   $'\tif l.carryingForeignEntries(tier.Name) {'   $'\tif false && l.carryingForeignEntries(tier.Name) {'   '^TestANewOwnerAdoptsInsteadOfUploading$'
+run_guard "a new owner uploads nothing over an entry it has not adopted" commitlog.go   $'\t\t\t!overlapsAny(TierObject{BaseOffset: s.BaseOffset, EndOffset: l.segments[i+1].BaseOffset}, unadopted) {'   $'\t\t\ttrue {'   '^TestATakeoverAcrossDifferentBoundariesLeavesNoOrphans$'
+run_guard "the sweep spares the reclaim queue" tier_state.go   $'\t\treferenced[e.key] = true'   $'\t\t_ = e'   '^TestTheSweepSparesObjectsWaitingToBeReclaimed$'
+
 run_guard "a strip-only pass removes nothing for its key" compact_cleaner.go   $'			merged.drops[i], merged.gcSegs[i] = nil, false'   $'			merged.gcSegs[i] = false'   '^TestAStripOnlyPassOnANonCompactedLog$'
 
 

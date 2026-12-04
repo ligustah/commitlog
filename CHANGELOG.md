@@ -5,6 +5,62 @@ compaction. Extracted from [liftbridge-io/liftbridge](https://github.com/liftbri
 internal commitlog package in June 2024; this changelog covers the standalone
 library from that fork onward.
 
+## v0.110.0 — 2026-12-04
+
+Replicas that share a tier store no longer each keep their own copy of the cold
+half, and a change of owner no longer uploads the history again (requested by
+durable_streams).
+
+### Breaking
+
+- **Tier manifest version 5.** `TierObject` gains `EndOffset`: where the
+  publishing log's next segment began, so a run of entries can be told apart
+  from one with a segment the owner kept local in between. A version 4 manifest
+  is refused; re-offload.
+- **An offloaded segment's local index is named after its log object**
+  (`<base>.<upload id>.index`). A directory written by an older build rebuilds
+  those indexes from the objects on its first open.
+
+### Added
+
+- **A follower frees what the tier covers.** `OffloadBefore` on a read-only tier
+  reads the store's manifest and replaces the local segments its objects cover,
+  writing nothing to the store. No new call: the schedule every replica already
+  runs is enough. Coverage is checked by offset range, not base offset:
+  - a run of local segments is replaced by a gapless run of objects that ends
+    on a boundary both share;
+  - or the sealed local segment the run ends inside is cut at that point.
+
+  Nothing above the follower's high watermark, or at or above `minOffset`, is
+  replaced. The follower's offloaded segments also follow the owner's rewrites,
+  joins and retention. The return value counts local segments freed.
+- **A new owner adopts before it uploads.** On the first `OffloadBefore` after
+  `SetTierReadOnly(tier, false)`, or after an open, the log adopts its
+  predecessor's objects the same way a follower does. It uploads nothing over
+  an entry it has not adopted. Every manifest it publishes, `Clean`'s included,
+  still names those entries, so a takeover drops none of them. Entries it
+  supersedes, or that its retention passes, are reclaimed like a rewrite's.
+
+### Fixed
+
+- **A follower no longer deletes the owner's objects.** `Truncate`,
+  `TruncateBefore` and the open-time overlap repair deleted an offloaded
+  segment's store objects even on a read-only tier. They now drop only the
+  local files. Retention, compaction and joins already left a read-only tier
+  alone; a test now pins all of them.
+- **A reopened log offloads again.** Only a roll sealed a segment, so after any
+  reopen every segment was unsealed, and `OffloadBefore` failed with "cannot
+  offload an unsealed segment".
+- **A reopened owner reads its successor's objects correctly.** A log that had
+  offloaded, then reopened after another owner republished the same base
+  offsets over different bytes, used to read the new objects through its old
+  index.
+- **Deleting an offloaded segment removes its block table too.** It used to be
+  left behind in the store.
+- **`UnreferencedObjects` is safe to feed to `DeleteStoreObjects` on the
+  owner.** It waits for any offload or rewrite in progress, and it no longer
+  lists objects still waiting in the reclaim queue.
+
 ## v0.109.2 — 2026-12-03
 
 ### Fixed

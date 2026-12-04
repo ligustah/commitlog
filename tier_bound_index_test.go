@@ -68,13 +68,13 @@ func TestAReopenedOwnerDoesNotReadANewObjectThroughItsOldIndex(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, first.Close())
 
-	// Written before it ever sees the store, as a replica's own copy is: opened
-	// over the store from the start, it would adopt the first log's objects and
-	// append after them.
-	second := open("second", nil)
+	// Its own store, so it publishes its own objects rather than adopting the
+	// first log's: what the first log reopens over is a manifest naming the same
+	// base offsets under keys its indexes were not built from.
+	republished, err := NewFileSegmentStore(filepath.Join(root, "republished"))
+	require.NoError(t, err)
+	second := open("second", oneTier(republished))
 	fill(second, big, small, small)
-	require.NoError(t, second.Close())
-	second = open("second", oneTier(store))
 	_, err = second.OffloadBefore(last)
 	require.NoError(t, err)
 	tier, err := second.TierManifest()
@@ -89,7 +89,7 @@ func TestAReopenedOwnerDoesNotReadANewObjectThroughItsOldIndex(t *testing.T) {
 	}
 	require.NoError(t, second.Close())
 
-	reopened := open("first", oneTierReadOnly(store, true))
+	reopened := open("first", oneTierReadOnly(republished, true))
 	defer reopened.Close()
 	// Each offset by seeking to it, which is what consults the index; a scan from
 	// the start walks the object's own frames and never asks.
