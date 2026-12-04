@@ -2771,6 +2771,7 @@ run_guard "a follower cuts the segment a run ends inside" tier_follow.go   $'\t\
 run_guard "a publish names the entries it has not adopted" manifest.go   $'\t\tentries := append(append([]TierObject{}, byTier[t.Name]...), keep...)'   $'\t\tentries := append([]TierObject{}, byTier[t.Name]...)'   '^TestANewOwnerAdoptsInsteadOfUploading$'
 run_guard "a new owner adopts before it uploads" commitlog.go   $'\tif l.carryingForeignEntries(tier.Name) {'   $'\tif false && l.carryingForeignEntries(tier.Name) {'   '^TestANewOwnerAdoptsInsteadOfUploading$'
 run_guard "a new owner uploads nothing over an entry it has not adopted" commitlog.go   $'\t\t\t!overlapsAny(TierObject{BaseOffset: s.BaseOffset, EndOffset: l.segments[i+1].BaseOffset}, unadopted) {'   $'\t\t\t(true || !overlapsAny(TierObject{BaseOffset: s.BaseOffset, EndOffset: l.segments[i+1].BaseOffset}, unadopted)) {'   '^TestATakeoverAcrossDifferentBoundariesLeavesNoOrphans$'
+run_guard "the tier holds nothing above the high watermark" commitlog.go   $'\tminOffset = min(minOffset, l.HighWatermark()+1)'   $'\t_ = min(minOffset, l.HighWatermark()+1)'   '^TestTheTierHoldsNothingAboveTheHighWatermark$'
 run_guard "the sweep spares the reclaim queue" tier_state.go   $'\t\treferenced[e.key] = true'   $'\t\t_ = e'   '^TestTheSweepSparesObjectsWaitingToBeReclaimed$'
 
 run_guard "a strip-only pass removes nothing for its key" compact_cleaner.go   $'			merged.drops[i], merged.gcSegs[i] = nil, false'   $'			merged.gcSegs[i] = false'   '^TestAStripOnlyPassOnANonCompactedLog$'
