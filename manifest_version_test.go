@@ -88,6 +88,7 @@ func TestATierManifestCarriesTheRecordCount(t *testing.T) {
 			LogKey:      logKey,
 			FirstOffset: 0,
 			LastOffset:  99,
+			EndOffset:   100,
 			Records:     42,
 		}},
 	})

@@ -124,7 +124,7 @@ func TestAManifestEntryPairsBlockModeWithABlockTable(t *testing.T) {
 			BaseOffset: 0, Tier: defaultTierName,
 			LogKey:    "00000000000000000000.aa.log",
 			BlockMode: mode, BlocksKey: blocks,
-			LastOffset: 5, PhysPosition: 128, Position: 128,
+			LastOffset: 5, EndOffset: 6, PhysPosition: 128, Position: 128,
 		}
 	}
 	for name, tc := range map[string]struct {

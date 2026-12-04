@@ -10,6 +10,8 @@ package commitlog
 // automatic cleaner on these logs.
 
 import (
+	"log/slog"
+
 	"github.com/pkg/errors"
 )
 
@@ -162,6 +164,15 @@ func (s *segment) swapTier(store SegmentStore, tier string, meta offloadMeta) ([
 	s.storeKey = meta.LogKey
 	s.indexKey = meta.IndexKey
 	s.blocksKey = meta.BlocksKey
+	if s.indexKey == "" {
+		// Warned rather than returned: the caller reads an error as "did not
+		// repoint", and it did. An index left under the old name is bound to
+		// nothing, so the next open rebuilds it from the object.
+		if err := s.rebindLocalIndexLocked(meta.LogKey); err != nil {
+			slog.Warn("commitlog: a moved segment's local index could not be renamed",
+				slog.Int64("base_offset", s.BaseOffset), slog.String("err", err.Error()))
+		}
+	}
 	return superseded, nil
 }
 

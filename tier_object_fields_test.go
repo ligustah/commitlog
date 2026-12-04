@@ -77,6 +77,9 @@ func TestTierObjectAddsOnlyManifestBookkeeping(t *testing.T) {
 		// Set only across an interrupted move's double-claim window, which is a
 		// property of the manifest rather than of the object.
 		"MovedFrom": true,
+		// Where the next segment of the publishing log begins, which is a fact
+		// about the log's segment list, not about this object.
+		"EndOffset": true,
 	}
 
 	shared := make(map[string]bool)

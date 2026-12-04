@@ -54,7 +54,7 @@ func TestALogThatFailsToOpenHoldsNothingAfterwards(t *testing.T) {
 	require.NoError(t, err)
 	logKey, indexKey, _ := newStoreKeys(base + 1_000_000)
 	body, err := json.Marshal(tierManifest{Version: manifestVersion, Segments: []TierObject{{
-		BaseOffset: base + 1_000_000, Tier: defaultTierName,
+		BaseOffset: base + 1_000_000, EndOffset: base + 1_000_001, Tier: defaultTierName,
 		LogKey: logKey, IndexKey: indexKey,
 	}}})
 	require.NoError(t, err)

@@ -53,6 +53,12 @@ type TierObject struct {
 	// routing without reading it.
 	FirstOffset int64
 	LastOffset  int64
+	// EndOffset is where the publishing log's next segment began when the
+	// manifest was written: the object holds every record that log had in
+	// [BaseOffset, EndOffset). Entries that meet end to start cover their span
+	// without a hole, which LastOffset cannot say — a compacted tail and a
+	// segment the owner kept local look the same from it.
+	EndOffset int64
 	// FirstWriteTime and LastWriteTime bound their timestamps, for time
 	// routing and age-based retention.
 	FirstWriteTime int64
@@ -174,10 +180,15 @@ func (l *commitLog) tierState() ([]TierObject, error) {
 	defer l.mu.RUnlock()
 
 	var out []TierObject
-	for _, s := range l.segments {
+	for i, s := range l.segments {
 		s.RLock()
 		if s.store != nil {
-			out = append(out, s.offloadMetaLocked().tierObject(s.BaseOffset, s.tier))
+			o := s.offloadMetaLocked().tierObject(s.BaseOffset, s.tier)
+			o.EndOffset = o.LastOffset + 1
+			if i+1 < len(l.segments) {
+				o.EndOffset = l.segments[i+1].BaseOffset
+			}
+			out = append(out, o)
 		}
 		s.RUnlock()
 	}

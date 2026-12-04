@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"encoding/json"
 	"log/slog"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 
@@ -47,7 +49,11 @@ const manifestKey = "manifest"
 // added to fix, in the other direction. The block header and the block table
 // both took a hard version bump for this same field; the manifest is the third
 // place a segment describes its count from, and it gets the same treatment.
-const manifestVersion = 4
+//
+// Version 5 adds EndOffset. An absent one decodes to 0, which reads as an object
+// covering nothing, and a replica deciding whether the tier covers its local
+// records would conclude the opposite of the truth in both directions.
+const manifestVersion = 5
 
 // defaultTierName is the conventional name for the one tier of a single-store
 // log. The library no longer writes it — every object records the name of the
@@ -238,6 +244,7 @@ func (l *commitLog) publishTierManifests(tiers []Tier, retiring []int64, pending
 		}
 		objs = kept
 	}
+	l.fillEndOffsets(objs, retiring)
 	// One manifest PER TIER, each naming only that tier's objects, because a
 	// tier that holds bytes it cannot describe is not self-contained — which is
 	// the principle ExportTierState/ImportTierState were removed to establish
@@ -268,6 +275,32 @@ func (l *commitLog) publishTierManifests(tiers []Tier, retiring []int64, pending
 		}
 	}
 	return nil
+}
+
+// fillEndOffsets sets each entry's EndOffset to the base of the segment that
+// follows it in this log, skipping the bases a join is retiring: a joined
+// result runs to the segment after its last input, not to its second one.
+func (l *commitLog) fillEndOffsets(objs []TierObject, retiring []int64) {
+	gone := make(map[int64]bool, len(retiring))
+	for _, base := range retiring {
+		gone[base] = true
+	}
+	l.mu.RLock()
+	bases := make([]int64, 0, len(l.segments))
+	for _, s := range l.segments {
+		if !gone[s.BaseOffset] {
+			bases = append(bases, s.BaseOffset)
+		}
+	}
+	l.mu.RUnlock()
+	for i := range objs {
+		j := sort.Search(len(bases), func(j int) bool { return bases[j] > objs[i].BaseOffset })
+		if j < len(bases) {
+			objs[i].EndOffset = bases[j]
+		} else {
+			objs[i].EndOffset = objs[i].LastOffset + 1
+		}
+	}
 }
 
 // mergeTierManifests unions what each tier says it holds.
@@ -424,6 +457,11 @@ func readTierManifest(store SegmentStore) ([]TierObject, error) {
 				"commitlog: tier manifest entry for base offset %d names no tier",
 				o.BaseOffset)
 		}
+		if o.EndOffset <= o.LastOffset || o.EndOffset <= o.BaseOffset {
+			return nil, errors.Errorf(
+				"commitlog: tier manifest entry for base offset %d ends at %d, "+
+					"at or before its last record %d", o.BaseOffset, o.EndOffset, o.LastOffset)
+		}
 	}
 	// The keys in here are the one part of the manifest that becomes an ACTION
 	// rather than a description: they end up in s.storeKey and s.indexKey, and
@@ -510,9 +548,17 @@ func (l *commitLog) adoptTierManifestLocked(objs []TierObject) (adopted int, err
 	if len(objs) == 0 {
 		return 0, nil
 	}
-	have := make(map[int64]bool, len(l.segments))
-	for _, s := range l.segments {
-		have[s.BaseOffset] = true
+	// Local records win over any entry that overlaps them, judged by record
+	// range rather than base offset: a manifest can carry a segment another
+	// replica cut at different boundaries.
+	held := func(o TierObject) bool {
+		for _, s := range l.segments {
+			last := max(s.BaseOffset, s.NextOffset()-1)
+			if o.BaseOffset <= last && s.BaseOffset <= o.LastOffset {
+				return true
+			}
+		}
+		return false
 	}
 
 	next := make([]*segment, len(l.segments), len(l.segments)+len(objs))
@@ -530,7 +576,15 @@ func (l *commitLog) adoptTierManifestLocked(objs []TierObject) (adopted int, err
 		}
 	}()
 	for _, o := range objs {
-		if have[o.BaseOffset] || o.LogKey == "" {
+		if o.LogKey == "" {
+			continue
+		}
+		if held(o) {
+			// A crash after a follower adopted this object and before it removed
+			// its own copy leaves the index it built; nothing will read it.
+			if o.IndexKey == "" {
+				_ = os.Remove(filepath.Join(l.Path, boundIndexName(o.LogKey)))
+			}
 			continue
 		}
 		if o.IndexKey != "" && l.RemoteIndexCache == nil {

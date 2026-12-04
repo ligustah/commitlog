@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -274,7 +275,61 @@ type segment struct {
 	// and a local one builds its own on open, cheaply, off local disk.
 	blocksKey string
 
+	// indexName overrides the index file's name. An offloaded segment that keeps
+	// its index locally names the file after its log object (boundIndexName), so
+	// an index can only ever be paired with the object it was built from.
+	indexName string
+
 	sync.RWMutex
+}
+
+// boundIndexName is the local index file of an offloaded segment whose log
+// object is logKey.
+//
+// A local index describes positions in ONE object's bytes, and replicas that
+// compact on their own write different bytes under the same base offset. Named
+// by base offset alone, an index built over one object would be read against
+// another after the manifest moved on — the wrong records, or none, with no
+// error. Named by key, a reopen keeps an index only when the manifest still
+// names the object it describes.
+func boundIndexName(logKey string) string {
+	return strings.TrimSuffix(logKey, logSuffix) + indexSuffix
+}
+
+// rebindLocalIndexLocked renames the local index to the name bound to logKey,
+// closing and reopening it around the rename because Windows refuses to rename
+// a mapped file. Caller holds the write lock.
+func (s *segment) rebindLocalIndexLocked(logKey string) error {
+	name := boundIndexName(logKey)
+	if s.Index == nil || s.indexName == name {
+		return nil
+	}
+	from := s.Index.Name()
+	if err := s.Index.Close(); err != nil {
+		return errors.Wrap(err, "close local index to rebind it")
+	}
+	to := filepath.Join(s.path, name)
+	if err := renameWithRetry(from, to); err != nil {
+		// Reopened where it was, so the segment keeps serving; the next open
+		// rebuilds the index from the object, since the name binds it to nothing.
+		return stderrors.Join(errors.Wrap(err, "rebind local index"), s.reopenIndexLocked(from))
+	}
+	s.indexName = name
+	return s.reopenIndexLocked(to)
+}
+
+func (s *segment) reopenIndexLocked(path string) error {
+	idx, err := newIndex(options{path: path, baseOffset: s.BaseOffset})
+	if err != nil {
+		s.Index = nil
+		return errors.Wrap(err, "reopen local index")
+	}
+	if _, err := idx.InitializePosition(); err != nil {
+		s.Index = nil
+		return stderrors.Join(errors.Wrap(err, "reopen local index"), idx.Close())
+	}
+	s.Index = idx
+	return nil
 }
 
 // isOffloaded reports whether the segment's log bytes live in a SegmentStore
@@ -601,6 +656,8 @@ func (s *segment) attachOffloadedLocked(store SegmentStore, tier string,
 		s.Index = nil
 		s.indexKey = meta.IndexKey
 		s.indexCache = cache
+	} else {
+		errs = append(errs, s.rebindLocalIndexLocked(meta.LogKey))
 	}
 	return stderrors.Join(errs...)
 }
@@ -756,6 +813,7 @@ func openOffloadedSegment(path string, baseOffset, maxBytes int64, codec compres
 	s.records = meta.Records
 
 	if meta.IndexKey == "" {
+		s.indexName = boundIndexName(meta.LogKey)
 		// Option 1: index kept local, loaded as usual — which means setupIndex,
 		// which means fetching the block table now rather than at the first read.
 		// That is a few KB per segment, and it is not avoidable here: this index
@@ -2843,14 +2901,21 @@ func (s *segment) swapReplacement(fresh *segment, meta offloadMeta) error {
 		// index, so its bytes have no future. The rewritten index beside it keeps
 		// the durable Close deliberately — THAT one is being published by the
 		// rename, and nothing rebuilds a short index on a sealed segment.
+		stale := s.Index.Name()
 		if err := s.Index.CloseDiscarding(); err != nil {
 			return errors.Wrap(err, "close stale local index")
 		}
 		if err := fresh.Index.Close(); err != nil {
 			return errors.Wrap(err, "close rewritten index")
 		}
-		if err := os.Rename(fresh.indexPath(), s.indexPath()); err != nil {
+		s.indexName = boundIndexName(newKey)
+		if err := renameWithRetry(fresh.indexPath(), s.indexPath()); err != nil {
 			return errors.Wrap(err, "install rewritten index")
+		}
+		if stale != s.indexPath() {
+			if err := os.Remove(stale); err != nil && !os.IsNotExist(err) {
+				return errors.Wrap(err, "remove superseded local index")
+			}
 		}
 		if err := s.setupIndex(); err != nil {
 			return errors.Wrap(err, "reopen rewritten index")
@@ -3757,5 +3822,8 @@ func (s *segment) logPath() string {
 }
 
 func (s *segment) indexPath() string {
+	if s.indexName != "" {
+		return filepath.Join(s.path, s.indexName)
+	}
 	return filepath.Join(s.path, fmt.Sprintf(fileFormat, s.BaseOffset, indexSuffix+s.suffix))
 }

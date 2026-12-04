@@ -1031,9 +1031,11 @@ func (l *commitLog) open() error {
 	if err != nil {
 		return err
 	}
-	offloaded := make(map[int64]bool, len(tier))
+	bound := make(map[string]bool, len(tier))
 	for _, o := range tier {
-		offloaded[o.BaseOffset] = true
+		if o.IndexKey == "" {
+			bound[boundIndexName(o.LogKey)] = true
+		}
 	}
 
 	hwFileRead := false
@@ -1070,12 +1072,12 @@ func (l *commitLog) open() error {
 		}
 	}
 	for _, file := range files {
-		// If this file is an index file, make sure it has a corresponding .log
-		// file OR a manifest entry. Only a truly orphaned index is removed.
+		// An index is kept beside its .log, or when the manifest names the
+		// object it is bound to (see boundIndexName). Anything else describes
+		// bytes nothing will read again.
 		if strings.HasSuffix(file.Name(), indexFileSuffix) {
 			stem := strings.TrimSuffix(file.Name(), indexFileSuffix)
-			base, convErr := strconv.Atoi(stem)
-			if !hasLog[stem] && (convErr != nil || !offloaded[int64(base)]) {
+			if !hasLog[stem] && !bound[file.Name()] {
 				if err := os.Remove(filepath.Join(l.Path, file.Name())); err != nil {
 					return err
 				}
@@ -1169,6 +1171,11 @@ func (l *commitLog) open() error {
 			return errors.Wrapf(err, "reconcile index tail of sealed segment %d",
 				s.BaseOffset)
 		}
+		// Only a roll seals, and a reopen rolls nothing, so without this every
+		// segment came back unsealed and OffloadBefore refused all of them. The
+		// flag alone: seal()'s index flush is for a segment that was just being
+		// written, and this one is already on disk.
+		s.sealed = true
 	}
 	// After every source of segments has been read, and before anything reads
 	// the list: two of them can describe the same records.
