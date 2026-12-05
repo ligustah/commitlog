@@ -3,6 +3,7 @@ package commitlog
 import (
 	"fmt"
 	"io"
+	"math"
 	"sort"
 
 	"github.com/ligustah/commitlog/blockv3"
@@ -36,11 +37,20 @@ type Block struct {
 // ReadBlocks is ReadMessageSet for a caller that stores blocks verbatim. See
 // the interface doc for the contract.
 func (l *commitLog) ReadBlocks(offset int64, maxBytes int) (head []byte, blocks []Block, err error) {
+	return l.ReadBlocksThrough(offset, maxBytes, math.MaxInt64)
+}
+
+// ReadBlocksThrough is ReadBlocks capped at an offset. See the interface doc
+// for the contract.
+func (l *commitLog) ReadBlocksThrough(offset int64, maxBytes int, through int64) (head []byte, blocks []Block, err error) {
 	if maxBytes <= 0 {
 		return nil, nil, errors.Wrap(ErrInvalidOptions, "maxBytes must be positive")
 	}
+	if offset > through {
+		return nil, nil, nil
+	}
 	err = l.readResolving(func() (err error) {
-		head, blocks, err = l.readBlocksOnce(offset, maxBytes)
+		head, blocks, err = l.readBlocksOnce(offset, maxBytes, through)
 		return err
 	})
 	if err != nil {
@@ -49,18 +59,18 @@ func (l *commitLog) ReadBlocks(offset int64, maxBytes int) (head []byte, blocks 
 	return head, blocks, nil
 }
 
-func (l *commitLog) readBlocksOnce(offset int64, maxBytes int) ([]byte, []Block, error) {
+func (l *commitLog) readBlocksOnce(offset int64, maxBytes int, through int64) ([]byte, []Block, error) {
 	seg, contains := findSegmentContains(l.segmentsSnapshot(), offset)
 	if seg == nil {
 		return nil, nil, ErrSegmentNotFound
 	}
-	return readBlocksFrom(seg, contains, offset, maxBytes)
+	return readBlocksFrom(seg, contains, offset, maxBytes, through)
 }
 
 // readBlocksFrom reads one segment, already resolved, in the units the segment
 // is stored in: the frames from offset to the end of its block as head, then
-// whole blocks.
-func readBlocksFrom(seg *segment, contains bool, offset int64, maxBytes int) (head []byte, blocks []Block, err error) {
+// whole blocks, none of it above through.
+func readBlocksFrom(seg *segment, contains bool, offset int64, maxBytes int, through int64) (head []byte, blocks []Block, err error) {
 	// Before anything asks for the layout: a tiered segment fetches its block
 	// table on demand, and the clamped path below never goes through findEntry,
 	// which is where every other reader has it loaded.
@@ -71,7 +81,7 @@ func readBlocksFrom(seg *segment, contains bool, offset int64, maxBytes int) (he
 		// Not block-framed: the segment's bytes ARE the logical framing, so
 		// everything it can give is head.
 		head, err := readMessageSetFrom(seg, contains, offset, maxBytes)
-		return head, nil, err
+		return framesThrough(head, through), nil, err
 	}
 	start := int64(0)
 	if contains {
@@ -102,10 +112,11 @@ func readBlocksFrom(seg *segment, contains bool, offset int64, maxBytes int) (he
 		return nil, nil, nil
 	}
 	if first := layout.blocks[0]; start > first.logicalStart {
-		head, err = readFramesBetween(seg, offset, start, first.logicalStart+first.logicalLen)
+		whole, err := readFramesBetween(seg, offset, start, first.logicalStart+first.logicalLen)
 		if err != nil {
 			return nil, nil, err
 		}
+		head = framesThrough(whole, through)
 		layout.blocks = layout.blocks[1:]
 	}
 	br := seg.newBlockReader()
@@ -130,6 +141,11 @@ func readBlocksFrom(seg *segment, contains bool, offset int64, maxBytes int) (he
 				return nil, nil, err
 			}
 			last = next - 1
+		}
+		// Whole or not at all: a block's records past through cannot be cut
+		// out of it without the decode this read exists to avoid.
+		if last > through {
+			break
 		}
 		data, err := br.read(b)
 		if err != nil {
@@ -174,6 +190,17 @@ func readFramesBetween(seg *segment, offset, start, end int64) ([]byte, error) {
 		out = append(out, ms...)
 	}
 	return out, nil
+}
+
+// framesThrough is the leading whole frames of ms whose offsets are at most
+// through.
+func framesThrough(ms []byte, through int64) []byte {
+	for _, e := range entriesForMessageSet(0, ms) {
+		if e.Offset > through {
+			return ms[:e.Position]
+		}
+	}
+	return ms
 }
 
 // AppendBlock is AppendMessageSet for a block obtained from ReadBlocks on

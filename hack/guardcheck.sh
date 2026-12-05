@@ -2647,6 +2647,15 @@ run_guard "a block read returns its first unit whole" block_replication.go   $'	
 # payload stops it.
 run_guard "a block read at an anchor does not decode" block_replication.go   $'		if a.Offset < offset {'   $'		if true {'   '^TestReadBlocksOverATieredSegmentIssuesNoDecode$'
 
+# ReadBlocksThrough: nothing above the bound, in any unit. A block straddling
+# it is withheld whole, the head and a codec-less log are cut by frame, and an
+# offset above it answers before the segment lookup can refuse it.
+run_guard "a capped block read withholds a straddling block" block_replication.go   $'		if last > through {'   $'		if false {'   '^TestReadBlocksThroughWithholdsABlockThatStraddlesTheBound$'
+run_guard "a capped block read cuts the head by frame" block_replication.go   $'		head = framesThrough(whole, through)'   $'		head = whole'   '^TestReadBlocksThroughCutsTheHeadAtTheBound$'
+run_guard "a capped read of a codec-less log cuts by frame" block_replication.go   $'		return framesThrough(head, through), nil, err'   $'		return head, nil, err'   '^TestReadBlocksThroughCutsALogWithNoCodec$'
+run_guard "a frame cut stops at the first frame above the bound" block_replication.go   $'		if e.Offset > through {'   $'		if false {'   '^TestReadBlocksThroughCutsTheHeadAtTheBound$'
+run_guard "a capped block read above its bound returns nothing" block_replication.go   $'	if offset > through {'   $'	if false {'   '^TestReadBlocksThroughAnswersAnOffsetAboveTheBoundWithNothing$'
+
 # Version-3 blocks at open. A payload the file does not hold in full is a torn
 # tail and ends the walk; a payload that is all there and does not decode is
 # damage and refuses the open. Each arm is falsified on its own subtest.

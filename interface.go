@@ -914,6 +914,14 @@ type CommitLog interface {
 	// and ErrSegmentNotFound rules are ReadMessageSet's.
 	ReadBlocks(offset int64, maxBytes int) (head []byte, blocks []Block, err error)
 
+	// ReadBlocksThrough is ReadBlocks that returns nothing above offset
+	// through, for a caller copying a log only up to a bound such as the
+	// source's high watermark. head keeps only the frames at or below through,
+	// and a block is returned only if its LastOffset is: a block straddling
+	// through is withheld whole until through passes it. An offset above
+	// through returns nothing and no error. Otherwise the rules are ReadBlocks'.
+	ReadBlocksThrough(offset int64, maxBytes int, through int64) (head []byte, blocks []Block, err error)
+
 	// AppendBlock is AppendMessageSet for a block obtained from ReadBlocks on
 	// another log. It decodes the payload to run exactly the checks
 	// AppendMessageSet runs — whole frames, first offset strictly above the
