@@ -205,10 +205,14 @@ func framesThrough(ms []byte, through int64) []byte {
 	return ms
 }
 
+func (b Block) isV3() bool {
+	return len(b.Data) > 1 && b.Data[0] == blockMagic && b.Data[1] == blockv3.Version
+}
+
 // AppendBlock is AppendMessageSet for a block obtained from ReadBlocks on
 // another log. See the interface doc for the contract.
 func (l *commitLog) AppendBlock(b Block) ([]int64, error) {
-	if len(b.Data) > 1 && b.Data[0] == blockMagic && b.Data[1] == blockv3.Version {
+	if b.isV3() {
 		// The header is the leader's and stays so: offsets, epoch, timestamp
 		// and identity are what the source stored, checked against this
 		// log's tail exactly as a version-2 block's framing is.
@@ -301,7 +305,7 @@ func (l *commitLog) AppendMessageSetAtEpoch(ms []byte, epoch uint64) ([]int64, e
 
 // AppendBlockAtEpoch implements CommitLog.
 func (l *commitLog) AppendBlockAtEpoch(b Block, epoch uint64) ([]int64, error) {
-	if len(b.Data) > 1 && b.Data[0] == blockMagic && b.Data[1] == blockv3.Version {
+	if b.isV3() {
 		data := bytes.Clone(b.Data)
 		h, recs, err := decodeV3ForAppend(data)
 		if err != nil {

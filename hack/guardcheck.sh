@@ -2629,7 +2629,7 @@ run_guard "the frame parse stops at a frame the bytes cannot hold" message_set.g
 run_guard "an appended set is tiled by whole frames" commitlog.go   $'framed != int64(setLen) {'   $'false && framed != int64(setLen) {'   '^TestAMessageSetCutInsideAFrameIsRefusedNotPanicked$'
 
 # AppendBlock's own refusals, beyond the ones it shares with AppendMessageSet.
-run_guard "an appended block's length matches its header" block_replication.go   $'len(b.Data) != want {'   $'false && len(b.Data) != want {'   '^TestAppendBlockRefusalsWriteNothing$'
+run_guard "an appended block's length matches its header" block_replication.go   $'len(data) != want {'   $'false && len(data) != want {'   '^TestAppendBlockRefusalsWriteNothing$'
 
 run_guard "an appended block's record count matches its payload" block_replication.go   $'	if len(entries) != int(records) {'   $'	if false && len(entries) != int(records) {'   '^TestAppendBlockRefusalsWriteNothing$'
 
@@ -2769,7 +2769,7 @@ run_guard "the block table reads each block's flags" block_table.go   $'			versi
 
 # AppendBlock's version-3 arm. Without it a version-3 block reaches the
 # version-2 header parse and is refused as another build's.
-run_guard "a replicated version-3 block is stored as it is" block_replication.go   $'	if len(b.Data) > 1 && b.Data[0] == blockMagic && b.Data[1] == blockv3.Version {'   $'	if false && b.Data[1] == blockv3.Version {'   '^TestAVersion3LogReplicatesByteForByte$'
+run_guard "a replicated version-3 block is stored as it is" block_replication.go   $'	return len(b.Data) > 1 && b.Data[0] == blockMagic && b.Data[1] == blockv3.Version'   $'	return false'   '^TestAVersion3LogReplicatesByteForByte$'
 
 # The strip-only pass. Without the arm a non-compacted log's strip spec falls
 # through to plain consolidation and every identity survives; without the

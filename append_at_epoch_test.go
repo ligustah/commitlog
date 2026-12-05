@@ -114,13 +114,16 @@ func TestARestampedBlockCarriesOnlyThisLogsEpoch(t *testing.T) {
 		_, blocks, err := src.ReadBlocks(0, 1<<30)
 		require.NoError(t, err)
 
-		// The first block at the log's epoch, the rest at a later one, which
-		// the restamp opens in this log's history as any append would.
+		// The batch's block, last and in its log's own format, at a later
+		// epoch, which the restamp opens in this log's history as any append
+		// would.
+		batch := blocks[len(blocks)-1]
+		require.Equal(t, name == "version 3", batch.isV3(), name)
 		dst, cleanup := mirrorLog(t, open, 7)
 		for i, b := range blocks {
-			epoch := uint64(9)
-			if i == 0 {
-				epoch = 7
+			epoch := uint64(7)
+			if i == len(blocks)-1 {
+				epoch = 9
 			}
 			given := bytes.Clone(b.Data)
 			offs, err := dst.AppendBlockAtEpoch(b, epoch)
@@ -128,10 +131,10 @@ func TestARestampedBlockCarriesOnlyThisLogsEpoch(t *testing.T) {
 			require.Equal(t, b.FirstOffset, offs[0], name)
 			require.Equal(t, given, b.Data, "%s: the caller's block is not modified", name)
 		}
-		expect := atEpoch(want, 9)
+		expect := atEpoch(want, 7)
 		for i := range expect {
-			if expect[i].offset <= blocks[0].LastOffset {
-				expect[i].leaderEpoch = 7
+			if expect[i].offset >= batch.FirstOffset {
+				expect[i].leaderEpoch = 9
 			}
 		}
 		require.Equal(t, expect, identities(t, dst), name)
@@ -139,7 +142,7 @@ func TestARestampedBlockCarriesOnlyThisLogsEpoch(t *testing.T) {
 		require.Equal(t, uint64(9), dst.leaderEpochCache.LastLeaderEpoch(), name)
 		last, err := dst.LastOffsetForLeaderEpoch(AtEpoch(7))
 		require.NoError(t, err)
-		require.Equal(t, blocks[0].LastOffset, last, name)
+		require.Equal(t, batch.FirstOffset-1, last, name)
 
 		replica, cleanupReplica := open(t, compress.Zstd)
 		replicateBlocks(t, dst, replica, 1<<20)
