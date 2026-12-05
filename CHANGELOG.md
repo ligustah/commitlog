@@ -5,6 +5,23 @@ compaction. Extracted from [liftbridge-io/liftbridge](https://github.com/liftbri
 internal commitlog package in June 2024; this changelog covers the standalone
 library from that fork onward.
 
+## Unreleased
+
+Cross-cluster mirroring (requested by durable_streams).
+
+### Added
+
+- **`ReadBlocksThrough(offset, maxBytes, through)`** is `ReadBlocks` that
+  returns nothing above `through`. The head is cut by frame, a block that
+  straddles `through` is withheld whole until `through` passes it, and an offset
+  above `through` returns nothing and no error.
+- **`AppendMessageSetAtEpoch` and `AppendBlockAtEpoch`** write records under
+  the given leader epoch instead of the one in their frames, keeping offsets,
+  gaps, timestamps and contents. The result is ordinary framing, so replicas
+  copy it through `AppendMessageSet`/`AppendBlock` and see only this log's
+  epochs. An epoch below `LastLeaderEpoch`, or a frame whose header checksum
+  fails, is `ErrMessageSetRefused`.
+
 ## v0.111.0 — 2026-12-04
 
 ### Breaking
