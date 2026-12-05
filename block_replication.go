@@ -1,12 +1,14 @@
 package commitlog
 
 import (
+	"bytes"
 	"fmt"
 	"io"
 	"math"
 	"sort"
 
 	"github.com/ligustah/commitlog/blockv3"
+	"github.com/ligustah/commitlog/compress"
 
 	"github.com/pkg/errors"
 )
@@ -221,29 +223,12 @@ func (l *commitLog) AppendBlock(b Block) ([]int64, error) {
 		}
 		return l.writeV3(l.activeSegment(), b.Data, h, recs)
 	}
-	codec, uLen, cLen, records, err := parseBlockHeader(b.Data)
-	if err != nil {
-		if errors.Is(err, ErrBlockFormat) {
-			// Another build's bytes, exactly as its writer meant them. The
-			// remedy is the right binary, not a different block.
-			return nil, err
-		}
-		return nil, errors.Wrapf(ErrMessageSetRefused, "block header: %v", err)
-	}
-	if want := blockHeaderLen + int(cLen); len(b.Data) != want {
-		return nil, errors.Wrapf(ErrMessageSetRefused,
-			"block is %d bytes, its header promises %d", len(b.Data), want)
-	}
 	// Decoded before the append lock, and decoded at all: the checks below are
 	// AppendMessageSet's, and they read offsets out of the framing. The bytes
 	// written are still b.Data.
-	logical, err := codec.DecompressInto(nil, b.Data[blockHeaderLen:])
+	codec, records, logical, err := decodeV2Block(b.Data)
 	if err != nil {
-		return nil, errors.Wrapf(ErrMessageSetRefused, "block payload does not decode: %v", err)
-	}
-	if len(logical) != int(uLen) {
-		return nil, errors.Wrapf(ErrMessageSetRefused,
-			"block decodes to %d bytes, its header promises %d", len(logical), uLen)
+		return nil, err
 	}
 
 	l.appendMu.Lock()
@@ -269,8 +254,107 @@ func (l *commitLog) AppendBlock(b Block) ([]int64, error) {
 		return l.append(segment, logical, entries)
 	}
 	return l.appendWith(segment, entries, func() error {
-		return segment.WriteBlock(b.Data, codec, int64(uLen), entries)
+		return segment.WriteBlock(b.Data, codec, int64(len(logical)), entries)
 	})
+}
+
+// decodeV2Block checks a version-2 block's header against its bytes and
+// returns its codec, its record count and the framing its payload decodes to.
+func decodeV2Block(data []byte) (codec compress.Codec, records uint32, logical []byte, err error) {
+	codec, uLen, cLen, records, err := parseBlockHeader(data)
+	if err != nil {
+		if errors.Is(err, ErrBlockFormat) {
+			// Another build's bytes, exactly as its writer meant them. The
+			// remedy is the right binary, not a different block.
+			return codec, 0, nil, err
+		}
+		return codec, 0, nil, errors.Wrapf(ErrMessageSetRefused, "block header: %v", err)
+	}
+	if want := blockHeaderLen + int(cLen); len(data) != want {
+		return codec, 0, nil, errors.Wrapf(ErrMessageSetRefused,
+			"block is %d bytes, its header promises %d", len(data), want)
+	}
+	logical, err = codec.DecompressInto(nil, data[blockHeaderLen:])
+	if err != nil {
+		return codec, 0, nil, errors.Wrapf(ErrMessageSetRefused, "block payload does not decode: %v", err)
+	}
+	if len(logical) != int(uLen) {
+		return codec, 0, nil, errors.Wrapf(ErrMessageSetRefused,
+			"block decodes to %d bytes, its header promises %d", len(logical), uLen)
+	}
+	return codec, records, logical, nil
+}
+
+// AppendMessageSetAtEpoch implements CommitLog.
+func (l *commitLog) AppendMessageSetAtEpoch(ms []byte, epoch uint64) ([]int64, error) {
+	ms, err := restampFrames(ms, epoch)
+	if err != nil {
+		return nil, err
+	}
+	l.appendMu.Lock()
+	defer l.appendMu.Unlock()
+	if err := l.checkRestampEpoch(epoch); err != nil {
+		return nil, err
+	}
+	return l.appendMessageSetLocked(ms)
+}
+
+// AppendBlockAtEpoch implements CommitLog.
+func (l *commitLog) AppendBlockAtEpoch(b Block, epoch uint64) ([]int64, error) {
+	if len(b.Data) > 1 && b.Data[0] == blockMagic && b.Data[1] == blockv3.Version {
+		data := bytes.Clone(b.Data)
+		h, recs, err := decodeV3ForAppend(data)
+		if err != nil {
+			return nil, err
+		}
+		if err := blockv3.Rewrite(data, h.BaseOffset, epoch, h.BaseTimestamp); err != nil {
+			return nil, errors.Wrapf(ErrMessageSetRefused, "block: %v", err)
+		}
+		h.LeaderEpoch = epoch
+		l.appendMu.Lock()
+		defer l.appendMu.Unlock()
+		if err := l.checkRestampEpoch(epoch); err != nil {
+			return nil, err
+		}
+		if _, err := l.checkAndPerformSplit(); err != nil {
+			return nil, err
+		}
+		return l.writeV3(l.activeSegment(), data, h, recs)
+	}
+	// A version-2 payload carries the epoch in every frame, so the block is
+	// decoded, restamped and written as this log writes any message set.
+	_, _, logical, err := decodeV2Block(b.Data)
+	if err != nil {
+		return nil, err
+	}
+	return l.AppendMessageSetAtEpoch(logical, epoch)
+}
+
+// checkRestampEpoch refuses an epoch below the log's latest, which would put
+// records of an older tenure after a newer one. The caller holds appendMu.
+func (l *commitLog) checkRestampEpoch(epoch uint64) error {
+	if last := l.leaderEpochCache.LastLeaderEpoch(); epoch < last {
+		return errors.Wrapf(ErrMessageSetRefused,
+			"epoch %d is below the log's latest leader epoch %d", epoch, last)
+	}
+	return nil
+}
+
+// restampFrames returns a copy of ms with every frame's leader epoch set to
+// epoch and its header checksum resealed. A frame whose header checksum does
+// not hold is refused rather than resealed, which would vouch for the damage.
+func restampFrames(ms []byte, epoch uint64) ([]byte, error) {
+	out := bytes.Clone(ms)
+	for _, e := range entriesForMessageSet(0, out) {
+		hdr := out[e.Position : e.Position+msgSetHeaderLen]
+		if storedHeaderCrc(hdr) != headerCrc(hdr) {
+			return nil, errors.Wrapf(ErrMessageSetRefused,
+				"frame at offset %d fails its header checksum", e.Offset)
+		}
+		encoding.PutUint64(hdr[leaderEpochPos:], epoch)
+		encoding.PutUint32(hdr[headerCrcPos:], headerCrc(hdr))
+	}
+	return out, nil
 }
 
 // blockTail is the part of a segment's block table from one logical position

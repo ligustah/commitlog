@@ -945,6 +945,22 @@ type CommitLog interface {
 	// another build meant, and the remedy is that build.
 	AppendBlock(b Block) ([]int64, error)
 
+	// AppendMessageSetAtEpoch is AppendMessageSet that writes every record
+	// with leader epoch epoch in place of the epoch its frame carries, for a
+	// caller copying records from a log whose epochs are not this log's.
+	// Offsets, gaps between them, timestamps and record contents are kept.
+	// The result is ordinary framing: a replica copies it with
+	// AppendMessageSet or AppendBlock and cannot tell it was restamped. An
+	// epoch below LastLeaderEpoch, or a frame whose header checksum fails, is
+	// ErrMessageSetRefused and nothing is written. ms is not modified.
+	AppendMessageSetAtEpoch(ms []byte, epoch uint64) ([]int64, error)
+
+	// AppendBlockAtEpoch is AppendBlock under AppendMessageSetAtEpoch's
+	// rules. A version-3 block keeps its payload and has its header
+	// rewritten; a version-2 block is decoded and written as a message set in
+	// this log's own codec. b.Data is not modified.
+	AppendBlockAtEpoch(b Block, epoch uint64) ([]int64, error)
+
 	// Clean applies retention and compaction rules against the log, if
 	// applicable.
 	Clean() error

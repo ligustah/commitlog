@@ -1397,6 +1397,10 @@ func (l *commitLog) AppendMessageSet(ms []byte) ([]int64, error) {
 	// interleaved with another append.
 	l.appendMu.Lock()
 	defer l.appendMu.Unlock()
+	return l.appendMessageSetLocked(ms)
+}
+
+func (l *commitLog) appendMessageSetLocked(ms []byte) ([]int64, error) {
 	if _, err := l.checkAndPerformSplit(); err != nil {
 		return nil, err
 	}

@@ -2656,6 +2656,18 @@ run_guard "a capped read of a codec-less log cuts by frame" block_replication.go
 run_guard "a frame cut stops at the first frame above the bound" block_replication.go   $'		if e.Offset > through {'   $'		if false {'   '^TestReadBlocksThroughCutsTheHeadAtTheBound$'
 run_guard "a capped block read above its bound returns nothing" block_replication.go   $'	if offset > through {'   $'	if false {'   '^TestReadBlocksThroughAnswersAnOffsetAboveTheBoundWithNothing$'
 
+# The restamping appends. Each frame is checked, restamped and resealed on a
+# copy; a version-3 block has its header rewritten and the synthesized framing
+# follows it, so a later epoch opens in this log's history.
+run_guard "a restamp rewrites each frame's epoch" block_replication.go   $'		encoding.PutUint64(hdr[leaderEpochPos:], epoch)'   $'		_ = epoch'   '^TestARestampedMessageSetCarriesOnlyThisLogsEpoch$'
+run_guard "a restamp reseals each frame's header" block_replication.go   $'		encoding.PutUint32(hdr[headerCrcPos:], headerCrc(hdr))'   $'		_ = hdr'   '^TestARestampedMessageSetCarriesOnlyThisLogsEpoch$'
+run_guard "a restamp copies the caller's set" block_replication.go   $'	out := bytes.Clone(ms)'   $'	out := ms'   '^TestARestampedMessageSetCarriesOnlyThisLogsEpoch$'
+run_guard "a restamp refuses a damaged header" block_replication.go   $'		if storedHeaderCrc(hdr) != headerCrc(hdr) {'   $'		if false {'   '^TestARestampRefusesAnOlderEpochAndADamagedHeader$'
+run_guard "a restamp refuses an older epoch" block_replication.go   $'	if last := l.leaderEpochCache.LastLeaderEpoch(); epoch < last {'   $'	if last := l.leaderEpochCache.LastLeaderEpoch(); epoch < last && false {'   '^TestARestampRefusesAnOlderEpochAndADamagedHeader$'
+run_guard "a restamped v3 block's header carries the epoch" block_replication.go   $'		if err := blockv3.Rewrite(data, h.BaseOffset, epoch, h.BaseTimestamp); err != nil {'   $'		if err := blockv3.Rewrite(data, h.BaseOffset, h.LeaderEpoch, h.BaseTimestamp); err != nil {'   '^TestARestampedBlockCarriesOnlyThisLogsEpoch$'
+run_guard "a restamped v3 block's framing carries the epoch" block_replication.go   $'		h.LeaderEpoch = epoch'   $'		_ = epoch'   '^TestARestampedBlockCarriesOnlyThisLogsEpoch$'
+run_guard "a restamp copies the caller's v3 block" block_replication.go   $'		data := bytes.Clone(b.Data)'   $'		data := b.Data'   '^TestARestampedBlockCarriesOnlyThisLogsEpoch$'
+
 # Version-3 blocks at open. A payload the file does not hold in full is a torn
 # tail and ends the walk; a payload that is all there and does not decode is
 # damage and refuses the open. Each arm is falsified on its own subtest.
